@@ -47,7 +47,7 @@ def _build_header(card: Card, shown_ts: int, reset_count: int = 0) -> str:
     parts = [
         format_lang_badge(card.language),
         _format_last_reviewed(card.last_reviewed_at, shown_ts),
-        f"⚠️ {reset_count}",
+        f"↻ {reset_count}",
     ]
     if card.is_archived: parts.append("📦 Archived")
     return " • ".join(parts)
