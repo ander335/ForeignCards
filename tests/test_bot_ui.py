@@ -1,6 +1,6 @@
 # Unit tests for bot keyboard layouts and pure UI rendering helpers.
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from bot.cards_manage import _render_edit_menu
 from bot.menu import _render_settings
@@ -8,7 +8,7 @@ from bot.train import render_card_back, render_card_front
 from db.models import Card, Language, PromptSide, User
 
 
-def _make_card(is_archived: bool = False) -> Card:
+def _make_card(is_archived: bool = False, last_reviewed_at: datetime = None) -> Card:
     now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
     return Card(
         id=42,
@@ -17,6 +17,7 @@ def _make_card(is_archived: bool = False) -> Card:
         term="pomsta",
         translation="месть",
         is_archived=is_archived,
+        last_reviewed_at=last_reviewed_at,
         created_at=now,
     )
 
@@ -47,48 +48,69 @@ def _row_texts(markup):
     return [[btn.text for btn in row] for row in markup.inline_keyboard]
 
 
-def test_header_hides_card_id_and_clarifies_review_count():
-    text_many, _ = render_card_front(_make_card(), _make_user(), due_count=22, is_ahead=False, shown_ts=1700000000)
-    header_many = text_many.splitlines()[0]
-    assert header_many == "🇨🇿 CS • 22 cards to review"
-    assert "#42" not in text_many
+def test_header_hides_card_id_and_omits_bucket_status():
+    text_active, _ = render_card_front(_make_card(), _make_user(), shown_ts=1700000000)
+    header_active = text_active.splitlines()[0]
+    assert header_active == "🇨🇿 CS"
+    assert "#42" not in text_active
+    assert "to review" not in text_active
+    assert "Studying ahead" not in text_active
 
-    text_one, _ = render_card_front(_make_card(), _make_user(), due_count=1, is_ahead=False, shown_ts=1700000000)
-    assert text_one.splitlines()[0] == "🇨🇿 CS • 1 card to review"
-
-    text_ahead, _ = render_card_front(_make_card(), _make_user(), due_count=0, is_ahead=True, shown_ts=1700000000)
-    assert text_ahead.splitlines()[0] == "🇨🇿 CS • ✨ Studying ahead"
-
-    text_arch, _ = render_card_front(_make_card(is_archived=True), _make_user(), due_count=0, is_ahead=True, shown_ts=1700000000)
+    text_arch, _ = render_card_front(_make_card(is_archived=True), _make_user(), shown_ts=1700000000)
     assert text_arch.splitlines()[0] == "🇨🇿 CS • 📦 Archived"
 
 
-def test_front_keyboard_has_edit_back_next_and_no_skip():
-    _, markup = render_card_front(_make_card(), _make_user(), due_count=5, is_ahead=False, shown_ts=1700000000, undo_id=10)
-    assert _row_texts(markup) == [["👀 Show Answer"], ["✏️ Edit", "↩️ Back", "✅ Next"]]
+def test_front_keyboard_places_edit_back_on_top_and_show_answer_left_on_bottom():
+    _, markup = render_card_front(_make_card(), _make_user(), shown_ts=1700000000, undo_id=10)
+    assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["👀 Show Answer", "✅ Next"]]
     callbacks = _button_callbacks(markup)
     assert "tr:r:42:1700000000" in callbacks
     assert all("sk" not in cb for cb in callbacks)
 
-    _, markup_no_undo = render_card_front(_make_card(), _make_user(), due_count=5, is_ahead=False, shown_ts=1700000000, undo_id=0)
-    assert _row_texts(markup_no_undo) == [["👀 Show Answer"], ["✏️ Edit", "✅ Next"]]
+    _, markup_no_undo = render_card_front(_make_card(), _make_user(), shown_ts=1700000000, undo_id=0)
+    assert _row_texts(markup_no_undo) == [["✏️ Edit"], ["👀 Show Answer", "✅ Next"]]
+
+    _, markup_arch = render_card_front(_make_card(is_archived=True), _make_user(), shown_ts=1700000000, undo_id=0)
+    assert _row_texts(markup_arch) == [["✏️ Edit", "♻️ Unarchive"], ["👀 Show Answer"]]
 
 
-def test_grade_keyboard_places_edit_back_above_forgot_remember():
-    text, markup = render_card_back(_make_card(is_archived=False), due_count=5, is_ahead=False, shown_ts=1700000000, undo_id=10)
+def test_grade_keyboard_uses_warning_icon_and_contextual_forgot_label():
+    shown_ts = 1700000000
+    shown_dt = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+
+    # Never reviewed -> ⚠️ Forgot
+    text, markup = render_card_back(_make_card(is_archived=False), shown_ts=shown_ts, undo_id=10)
     assert "#42" not in text
-    assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["❌ Forgot", "✅ Remember"]]
+    assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["⚠️ Forgot", "✅ Remember"]]
     assert all("Archive" not in t for t in _button_texts(markup))
+
+    # Reviewed >= 24h ago -> ⚠️ Forgot
+    _, markup_24h = render_card_back(_make_card(last_reviewed_at=shown_dt - timedelta(days=1)), shown_ts=shown_ts, undo_id=10)
+    assert _row_texts(markup_24h) == [["✏️ Edit", "↩️ Back"], ["⚠️ Forgot", "✅ Remember"]]
+
+    # Reviewed < 24h ago (e.g. 5 minutes ago) -> ⚠️ Don't remember
+    _, markup_recent = render_card_back(_make_card(last_reviewed_at=shown_dt - timedelta(minutes=5)), shown_ts=shown_ts, undo_id=10)
+    assert _row_texts(markup_recent) == [["✏️ Edit", "↩️ Back"], ["⚠️ Don't remember", "✅ Remember"]]
 
 
 def test_spoiler_keyboard_has_no_skip_and_keeps_same_row_order():
-    _, markup = render_card_front(_make_card(), _make_user(use_spoiler=True), due_count=3, is_ahead=False, shown_ts=1700000000, undo_id=7)
-    assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["❌ Forgot", "✅ Remember"]]
+    shown_ts = 1700000000
+    shown_dt = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+    _, markup = render_card_front(_make_card(), _make_user(use_spoiler=True), shown_ts=shown_ts, undo_id=7)
+    assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["⚠️ Forgot", "✅ Remember"]]
     assert all("sk" not in cb for cb in _button_callbacks(markup))
+
+    _, markup_recent = render_card_front(
+        _make_card(last_reviewed_at=shown_dt - timedelta(hours=2)),
+        _make_user(use_spoiler=True),
+        shown_ts=shown_ts,
+        undo_id=7,
+    )
+    assert _row_texts(markup_recent) == [["✏️ Edit", "↩️ Back"], ["⚠️ Don't remember", "✅ Remember"]]
 
 
 def test_grade_keyboard_shows_unarchive_only_when_archived():
-    _, markup = render_card_back(_make_card(is_archived=True), due_count=0, is_ahead=True, shown_ts=1700000000)
+    _, markup = render_card_back(_make_card(is_archived=True), shown_ts=1700000000)
     assert "♻️ Unarchive" in _button_texts(markup)
 
 

@@ -13,7 +13,6 @@ from core.logger_config import logger
 from core.security_utils import InputValidator
 from db.db import (
     add_cards,
-    count_due_cards,
     delete_cards_by_ids,
     find_duplicate_card,
     get_card,
@@ -110,9 +109,8 @@ async def _handle_edit_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await context.bot.send_message(chat_id=chat_id, text=f"Card #{card_id} not found.")
         return
 
-    now = datetime.now(timezone.utc)
-    due_count = count_due_cards(user.user_id, updated.language, now=now)
-    card_text, card_markup = render_card_front(updated, user, due_count, is_ahead=(due_count == 0), shown_ts=int(now.timestamp()))
+    shown_ts = int(datetime.now(timezone.utc).timestamp())
+    card_text, card_markup = render_card_front(updated, user, shown_ts=shown_ts)
     if origin_msg_id:
         try:
             await context.bot.edit_message_text(

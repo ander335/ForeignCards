@@ -104,24 +104,21 @@ def pick_next_card(
     now: Optional[datetime] = None,
     last_card_id: Optional[int] = None,
     exclude_card_id: Optional[int] = None,
-) -> Tuple[Optional[Card], bool]:
-    # Pick next study card prioritizing expired relearning cards, then ID-locality within due/ahead pool.
-    if not candidates: return None, False
+) -> Optional[Card]:
+    # Pick next study card prioritizing expired relearning cards, then ID-locality within due/upcoming pool.
+    if not candidates: return None
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
     filtered = [c for c in candidates if c.id != exclude_card_id] if exclude_card_id is not None else list(candidates)
     if not filtered: filtered = list(candidates)
     due_pool = [c for c in filtered if ensure_utc(c.due_at) <= now_utc]
     if due_pool:
-        is_ahead = False
         relearning = [c for c in due_pool if c.interval_days == 0.0 and c.last_reviewed_at is not None]
-        if relearning: return relearning[0], False
+        if relearning: return relearning[0]
         pool = due_pool
     else:
-        is_ahead = True
         pool = filtered[:AHEAD_POOL_SIZE]
     if last_card_id is not None:
         neighbors = [c for c in pool if 0 < abs(c.id - last_card_id) <= LOCALITY_RADIUS]
         if neighbors:
-            chosen = min(neighbors, key=lambda c: (abs(c.id - last_card_id), 0 if c.id > last_card_id else 1, c.id))
-            return chosen, is_ahead
-    return pool[0], is_ahead
+            return min(neighbors, key=lambda c: (abs(c.id - last_card_id), 0 if c.id > last_card_id else 1, c.id))
+    return pool[0]

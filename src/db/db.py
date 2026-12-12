@@ -235,23 +235,6 @@ def get_study_candidates(user_id: int, language: Language, limit: int = 20) -> L
         )
 
 
-def count_due_cards(user_id: int, language: Language, now: Optional[datetime] = None) -> int:
-    # Count active cards in (user_id, language) currently due for review.
-    now_utc = ensure_utc(now or datetime.now(timezone.utc))
-    with db_session() as session:
-        return (
-            session.query(func.count(Card.id))
-            .filter(
-                Card.user_id == user_id,
-                Card.language == language,
-                Card.is_archived.is_(False),
-                Card.due_at <= now_utc,
-            )
-            .scalar()
-            or 0
-        )
-
-
 def apply_review(
     user_id: int,
     card_id: int,

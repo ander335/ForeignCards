@@ -129,21 +129,21 @@ def test_pick_next_card_relearning_locality_and_ahead():
     # Expired relearning card surfaces immediately over ID-locality.
     relearn = _make_card(100, interval_days=0.0, due_at=now - timedelta(minutes=1), last_reviewed_at=now - timedelta(minutes=4))
     neighbor = _make_card(11, interval_days=3.0, due_at=now - timedelta(hours=1), last_reviewed_at=now - timedelta(days=3))
-    chosen, is_ahead = pick_next_card([neighbor, relearn], now=now, last_card_id=10)
-    assert chosen.id == 100 and not is_ahead
+    chosen = pick_next_card([neighbor, relearn], now=now, last_card_id=10)
+    assert chosen.id == 100
 
     # ID-locality prefers closer ID within 15, preferring c.id > last_card_id on ties.
     c8 = _make_card(8, interval_days=0.0, due_at=now - timedelta(minutes=5))
     c12 = _make_card(12, interval_days=0.0, due_at=now - timedelta(minutes=5))
     c50 = _make_card(50, interval_days=0.0, due_at=now - timedelta(hours=2))
-    chosen, is_ahead = pick_next_card([c50, c8, c12], now=now, last_card_id=10)
-    assert chosen.id == 12 and not is_ahead
+    chosen = pick_next_card([c50, c8, c12], now=now, last_card_id=10)
+    assert chosen.id == 12
 
-    # Ahead-of-schedule fallback when nothing is due.
+    # Continuous loop fallback when nothing is due.
     future1 = _make_card(1, interval_days=5.0, due_at=now + timedelta(days=1))
     future2 = _make_card(2, interval_days=5.0, due_at=now + timedelta(days=2))
-    chosen, is_ahead = pick_next_card([future1, future2], now=now, last_card_id=1, exclude_card_id=1)
-    assert chosen.id == 2 and is_ahead
+    chosen = pick_next_card([future1, future2], now=now, last_card_id=1, exclude_card_id=1)
+    assert chosen.id == 2
 
 
 def test_format_interval():

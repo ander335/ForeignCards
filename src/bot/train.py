@@ -1,7 +1,7 @@
-# Single-message flashcard training loop with stateless callbacks: Show, Next/Remember, Forgot, Back, and Archive.
+# Single-message flashcard training loop with stateless callbacks: Show, Next/Remember, Forgot/Don't remember, Back, and Archive.
 
 import html
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
@@ -10,7 +10,6 @@ from telegram.ext import ContextTypes
 from core.logger_config import logger
 from db.db import (
     apply_review,
-    count_due_cards,
     get_card,
     get_study_candidates,
     get_user,
@@ -18,7 +17,7 @@ from db.db import (
     undo_review,
 )
 from db.models import Card, Language, PromptSide, ReviewRating, User
-from services.scheduler import format_interval, pick_next_card
+from services.scheduler import ensure_utc, format_interval, pick_next_card
 
 LANGUAGE_META = {
     Language.ENGLISH: ("🇬🇧", "EN", "English"),
@@ -33,12 +32,10 @@ def format_lang_badge(language: Language) -> str:
     return f"{flag} {code}"
 
 
-def _build_header(card: Card, due_count: int, is_ahead: bool) -> str:
-    # Build single-line card status header without distracting card IDs.
+def _build_header(card: Card) -> str:
+    # Build compact card header with language badge and optional archived tag.
     badge = format_lang_badge(card.language)
-    if card.is_archived: return f"{badge} • 📦 Archived"
-    status = "✨ Studying ahead" if is_ahead else f"{due_count} {'card' if due_count == 1 else 'cards'} to review"
-    return f"{badge} • {status}"
+    return f"{badge} • 📦 Archived" if card.is_archived else badge
 
 
 def _build_utility_row(card: Card, undo_id: int) -> list[InlineKeyboardButton]:
@@ -49,21 +46,21 @@ def _build_utility_row(card: Card, undo_id: int) -> list[InlineKeyboardButton]:
     return row
 
 
-def render_card_front(card: Card, user: User, due_count: int, is_ahead: bool, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+def render_card_front(card: Card, user: User, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
     # Render front face (2-tap Show Answer, or 1-tap <tg-spoiler> reveal when user.use_spoiler is enabled).
-    if user.use_spoiler: return _render_spoiler_card(card, user, due_count, is_ahead, shown_ts, undo_id)
-    header = _build_header(card, due_count, is_ahead)
+    if user.use_spoiler: return _render_spoiler_card(card, user, shown_ts, undo_id)
+    header = _build_header(card)
     prompt = card.term if user.prompt_side == PromptSide.TERM else card.translation
     text = f"{header}\n\n<b>{html.escape(prompt)}</b>"
-    row1 = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ts}:{undo_id}")]
-    row2 = _build_utility_row(card, undo_id)
-    if not card.is_archived: row2.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:r:{card.id}:{shown_ts}"))
-    return text, InlineKeyboardMarkup([row1, row2])
+    top_row = _build_utility_row(card, undo_id)
+    bottom_row = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ts}:{undo_id}")]
+    if not card.is_archived: bottom_row.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:r:{card.id}:{shown_ts}"))
+    return text, InlineKeyboardMarkup([top_row, bottom_row])
 
 
-def _render_spoiler_card(card: Card, user: User, due_count: int, is_ahead: bool, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+def _render_spoiler_card(card: Card, user: User, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
     # Render 1-tap <tg-spoiler> card showing prompt and hidden answer with grading buttons immediately.
-    header = _build_header(card, due_count, is_ahead)
+    header = _build_header(card)
     term_esc = html.escape(card.term)
     transl_esc = html.escape(card.translation)
     example_part = f"\n<blockquote><tg-spoiler>{html.escape(card.example)}</tg-spoiler></blockquote>" if card.example else ""
@@ -77,9 +74,9 @@ def _render_spoiler_card(card: Card, user: User, due_count: int, is_ahead: bool,
     return text, _build_grade_keyboard(card, shown_ts, undo_id)
 
 
-def render_card_back(card: Card, due_count: int, is_ahead: bool, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+def render_card_back(card: Card, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
     # Render full revealed flashcard with grading actions.
-    header = _build_header(card, due_count, is_ahead)
+    header = _build_header(card)
     term_line = f"<b>{html.escape(card.term)}</b>"
     if card.transcription: term_line += f" <code>[{html.escape(card.transcription)}]</code>"
     body = f"{term_line}\n{html.escape(card.translation)}"
@@ -87,11 +84,20 @@ def render_card_back(card: Card, due_count: int, is_ahead: bool, shown_ts: int, 
     return f"{header}\n\n{body}", _build_grade_keyboard(card, shown_ts, undo_id)
 
 
+def _negative_grade_label(card: Card, shown_ts: int) -> str:
+    # Label negative button 'Don't remember' when card was already reviewed within the last 24 hours.
+    if card.last_reviewed_at is not None:
+        shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+        if (shown_at - ensure_utc(card.last_reviewed_at)) < timedelta(days=1):
+            return "⚠️ Don't remember"
+    return "⚠️ Forgot"
+
+
 def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int) -> InlineKeyboardMarkup:
-    # Build grading keyboard with Edit/Back on top and Forgot/Remember on bottom.
+    # Build grading keyboard with Edit/Back on top and Forgot (or Don't remember)/Remember on bottom.
     top_row = _build_utility_row(card, undo_id)
     bottom_row = [
-        InlineKeyboardButton("❌ Forgot", callback_data=f"tr:f:{card.id}:{shown_ts}"),
+        InlineKeyboardButton(_negative_grade_label(card, shown_ts), callback_data=f"tr:f:{card.id}:{shown_ts}"),
         InlineKeyboardButton("✅ Remember", callback_data=f"tr:r:{card.id}:{shown_ts}"),
     ]
     return InlineKeyboardMarkup([top_row, bottom_row])
@@ -123,7 +129,7 @@ async def show_next_card(
     # Pick and render the next study card for user.active_language in place or as a new message.
     now = datetime.now(timezone.utc)
     candidates = get_study_candidates(user.user_id, user.active_language, limit=20)
-    card, is_ahead = pick_next_card(candidates, now=now, last_card_id=last_card_id, exclude_card_id=exclude_card_id)
+    card = pick_next_card(candidates, now=now, last_card_id=last_card_id, exclude_card_id=exclude_card_id)
     if not card:
         _, _, lang_name = LANGUAGE_META[user.active_language]
         text = (
@@ -132,9 +138,8 @@ async def show_next_card(
         )
         await _safe_edit_or_send(update, text, send_new=send_new)
         return
-    due_count = count_due_cards(user.user_id, user.active_language, now=now)
     shown_ts = int(now.timestamp())
-    text, markup = render_card_front(card, user, due_count, is_ahead, shown_ts, undo_id=undo_id)
+    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id)
     await _safe_edit_or_send(update, text, reply_markup=markup, send_new=send_new)
 
 
@@ -144,11 +149,8 @@ async def show_specific_card(update: Update, user: User, card_id: int, undo_id: 
     if not card:
         await _safe_edit_or_send(update, f"Card #{card_id} not found.")
         return
-    now = datetime.now(timezone.utc)
-    due_count = count_due_cards(user.user_id, card.language, now=now)
-    is_ahead = due_count == 0
-    shown_ts = int(now.timestamp())
-    text, markup = render_card_front(card, user, due_count, is_ahead, shown_ts, undo_id=undo_id)
+    shown_ts = int(datetime.now(timezone.utc).timestamp())
+    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id)
     await _safe_edit_or_send(update, text, reply_markup=markup)
 
 
@@ -185,9 +187,7 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer("Card not found.", show_alert=True)
             return
         await query.answer()
-        now = datetime.now(timezone.utc)
-        due_count = count_due_cards(user.user_id, card.language, now=now)
-        text, markup = render_card_back(card, due_count, is_ahead=(due_count == 0), shown_ts=shown_ts, undo_id=undo_id)
+        text, markup = render_card_back(card, shown_ts=shown_ts, undo_id=undo_id)
         await _safe_edit_or_send(update, text, reply_markup=markup)
         return
 
@@ -205,7 +205,7 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if updated_card is None or review is None:
             await query.answer("Already graded")
             return
-        toast = f"✅ Next in {format_interval(updated_card.interval_days)}" if rating == ReviewRating.REMEMBER else "❌ Relearn in 3m"
+        toast = f"✅ Next in {format_interval(updated_card.interval_days)}" if rating == ReviewRating.REMEMBER else "⚠️ Relearn in 3m"
         await query.answer(toast)
         await show_next_card(update, user, last_card_id=card_id, exclude_card_id=card_id, undo_id=review.id)
         return
