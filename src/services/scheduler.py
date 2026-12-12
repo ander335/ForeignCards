@@ -10,6 +10,10 @@ FORGOT_RELEARN_MINUTES = 3
 MIN_EASE_FACTOR = 1.3
 MAX_EASE_FACTOR = 3.0
 MAX_INTERVAL_DAYS = 365.0
+BASE_REMEMBER_INTERVAL_DAYS = 3.0
+INSTANT_RECALL_MULTIPLIER = 1.25
+ACTIVE_RECENCY_DAYS = 30
+OLD_DECK_CADENCE = 4
 LOCALITY_RADIUS = 15
 AHEAD_POOL_SIZE = 10
 
@@ -34,24 +38,41 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def _compute_remember(prev_streak: int, prev_interval: float, prev_ease: float, elapsed_days: Optional[float]) -> Tuple[int, float, float]:
-    # Compute (new_streak, new_interval_days, new_ease) for a 'remember' rating with anti-cramming guard.
+def _compute_remember(
+    prev_streak: int,
+    prev_interval: float,
+    prev_ease: float,
+    elapsed_days: Optional[float],
+    instant: bool = False,
+) -> Tuple[int, float, float]:
+    # Compute (new_streak, new_interval_days, new_ease) for 'remember' / instant 'next' with anti-cramming guard.
     if prev_interval > 0.0 and elapsed_days is not None and elapsed_days < 0.5 * prev_interval:
         scaled = prev_interval * (1.0 + (prev_ease - 1.0) * (elapsed_days / prev_interval))
         return prev_streak, min(MAX_INTERVAL_DAYS, round(scaled, 1)), prev_ease
+    if instant and prev_streak == 0 and (elapsed_days is None or elapsed_days >= 1.0):
+        # Instant recall on front without reveal skips starter step when not just forgotten.
+        effective_base = max(BASE_REMEMBER_INTERVAL_DAYS, elapsed_days) if elapsed_days is not None else BASE_REMEMBER_INTERVAL_DAYS
+        new_interval = min(MAX_INTERVAL_DAYS, round(effective_base * prev_ease, 1))
+        return 2, new_interval, min(MAX_EASE_FACTOR, round(prev_ease + 0.08, 2))
     new_streak = prev_streak + 1
     if new_streak == 1:
-        new_interval = 1.0
-    elif new_streak == 2:
-        new_interval = 3.0
+        scaled_lapse = round(elapsed_days * 0.5, 1) if elapsed_days is not None else BASE_REMEMBER_INTERVAL_DAYS
+        new_interval = min(MAX_INTERVAL_DAYS, max(BASE_REMEMBER_INTERVAL_DAYS, scaled_lapse))
     else:
         effective_base = max(prev_interval, elapsed_days) if elapsed_days is not None else prev_interval
-        new_interval = min(MAX_INTERVAL_DAYS, round(max(3.0, effective_base) * prev_ease, 1))
-    new_ease = min(MAX_EASE_FACTOR, round(prev_ease + 0.05, 2))
+        mult = prev_ease * (INSTANT_RECALL_MULTIPLIER if instant else 1.0)
+        new_interval = min(MAX_INTERVAL_DAYS, round(max(BASE_REMEMBER_INTERVAL_DAYS, effective_base) * mult, 1))
+    new_ease = min(MAX_EASE_FACTOR, round(prev_ease + (0.08 if instant else 0.05), 2))
     return new_streak, new_interval, new_ease
 
 
-def compute_review_transition(card: Card, rating: ReviewRating, shown_at: datetime, now: Optional[datetime] = None) -> Optional[ReviewTransition]:
+def compute_review_transition(
+    card: Card,
+    rating: ReviewRating,
+    shown_at: datetime,
+    now: Optional[datetime] = None,
+    instant: bool = False,
+) -> Optional[ReviewTransition]:
     # Compute SRS transition for a graded review; returns None on duplicate button tap.
     if rating not in (ReviewRating.REMEMBER, ReviewRating.FORGOT): raise ValueError(f"Unsupported review rating: {rating}")
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
@@ -67,7 +88,7 @@ def compute_review_transition(card: Card, rating: ReviewRating, shown_at: dateti
         new_ease = max(MIN_EASE_FACTOR, round(prev_ease - 0.20, 2))
         new_due_at = now_utc + timedelta(minutes=FORGOT_RELEARN_MINUTES)
     else:
-        new_streak, new_interval, new_ease = _compute_remember(prev_streak, prev_interval, prev_ease, elapsed_days)
+        new_streak, new_interval, new_ease = _compute_remember(prev_streak, prev_interval, prev_ease, elapsed_days, instant=instant)
         new_due_at = now_utc + timedelta(days=new_interval)
     return ReviewTransition(
         rating=rating,
@@ -84,11 +105,11 @@ def compute_review_transition(card: Card, rating: ReviewRating, shown_at: dateti
     )
 
 
-def preview_remember_interval(card: Card, now: Optional[datetime] = None) -> float:
+def preview_remember_interval(card: Card, now: Optional[datetime] = None, instant: bool = False) -> float:
     # Preview the next interval in days if the card is graded 'remember' right now.
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
     elapsed_days = max(0.0, (now_utc - ensure_utc(card.last_reviewed_at)).total_seconds() / 86400.0) if card.last_reviewed_at is not None else None
-    _, new_interval, _ = _compute_remember(card.streak, card.interval_days, card.ease_factor, elapsed_days)
+    _, new_interval, _ = _compute_remember(card.streak, card.interval_days, card.ease_factor, elapsed_days, instant=instant)
     return new_interval
 
 
@@ -99,13 +120,34 @@ def format_interval(days: float) -> str:
     return f"{int(rounded)}d" if rounded == int(rounded) else f"{rounded:.1f}d"
 
 
+def _staleness_ts(card: Card) -> datetime:
+    # Return last review timestamp (or creation timestamp for never-reviewed cards).
+    return ensure_utc(card.last_reviewed_at if card.last_reviewed_at is not None else card.created_at)
+
+
+def _is_recent_active(card: Card, now_utc: datetime) -> bool:
+    # Return True if card was reviewed within ACTIVE_RECENCY_DAYS and still has low streak (<= 1).
+    if card.last_reviewed_at is None or card.streak > 1: return False
+    return ensure_utc(card.last_reviewed_at) >= (now_utc - timedelta(days=ACTIVE_RECENCY_DAYS))
+
+
+def _pick_with_locality(pool: Sequence[Card], last_card_id: Optional[int]) -> Card:
+    # Prefer an ID-neighbor within LOCALITY_RADIUS if present, otherwise return pool[0].
+    if last_card_id is not None:
+        neighbors = [c for c in pool if 0 < abs(c.id - last_card_id) <= LOCALITY_RADIUS]
+        if neighbors:
+            return min(neighbors, key=lambda c: (abs(c.id - last_card_id), 0 if c.id > last_card_id else 1, c.id))
+    return pool[0]
+
+
 def pick_next_card(
     candidates: Sequence[Card],
     now: Optional[datetime] = None,
     last_card_id: Optional[int] = None,
     exclude_card_id: Optional[int] = None,
+    prefer_old: bool = False,
 ) -> Optional[Card]:
-    # Pick next study card prioritizing expired relearning cards, then ID-locality within due/upcoming pool.
+    # Pick next study card: expired relearning immediately, then 3:1 recent-active vs stalest old-deck due cards.
     if not candidates: return None
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
     filtered = [c for c in candidates if c.id != exclude_card_id] if exclude_card_id is not None else list(candidates)
@@ -113,12 +155,17 @@ def pick_next_card(
     due_pool = [c for c in filtered if ensure_utc(c.due_at) <= now_utc]
     if due_pool:
         relearning = [c for c in due_pool if c.interval_days == 0.0 and c.last_reviewed_at is not None]
-        if relearning: return relearning[0]
-        pool = due_pool
-    else:
-        pool = filtered[:AHEAD_POOL_SIZE]
-    if last_card_id is not None:
-        neighbors = [c for c in pool if 0 < abs(c.id - last_card_id) <= LOCALITY_RADIUS]
-        if neighbors:
-            return min(neighbors, key=lambda c: (abs(c.id - last_card_id), 0 if c.id > last_card_id else 1, c.id))
-    return pool[0]
+        if relearning: return min(relearning, key=lambda c: (ensure_utc(c.due_at), c.id))
+        recent_pool = [c for c in due_pool if _is_recent_active(c, now_utc)]
+        old_pool = [c for c in due_pool if not _is_recent_active(c, now_utc)]
+        use_old = (prefer_old and bool(old_pool)) or not recent_pool
+        if use_old:
+            stalest_date = min(_staleness_ts(c).date() for c in old_pool)
+            pool = sorted(
+                [c for c in old_pool if _staleness_ts(c).date() == stalest_date],
+                key=lambda c: (_staleness_ts(c), ensure_utc(c.due_at), c.id),
+            )
+            return _pick_with_locality(pool, last_card_id)
+        return min(recent_pool, key=lambda c: (ensure_utc(c.due_at), _staleness_ts(c), c.id))
+    ahead_pool = sorted(filtered, key=lambda c: (ensure_utc(c.due_at), _staleness_ts(c), c.id))[:AHEAD_POOL_SIZE]
+    return _pick_with_locality(ahead_pool, last_card_id)

@@ -16,6 +16,7 @@ from db.db import (
     delete_cards_by_ids,
     find_duplicate_card,
     get_card,
+    get_card_forget_count,
     get_user,
     search_cards,
     set_card_archived,
@@ -110,7 +111,8 @@ async def _handle_edit_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return
 
     shown_ts = int(datetime.now(timezone.utc).timestamp())
-    card_text, card_markup = render_card_front(updated, user, shown_ts=shown_ts)
+    reset_count = get_card_forget_count(updated.id)
+    card_text, card_markup = render_card_front(updated, user, shown_ts=shown_ts, reset_count=reset_count)
     if origin_msg_id:
         try:
             await context.bot.edit_message_text(

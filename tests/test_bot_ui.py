@@ -48,23 +48,39 @@ def _row_texts(markup):
     return [[btn.text for btn in row] for row in markup.inline_keyboard]
 
 
-def test_header_hides_card_id_and_omits_bucket_status():
-    text_active, _ = render_card_front(_make_card(), _make_user(), shown_ts=1700000000)
-    header_active = text_active.splitlines()[0]
-    assert header_active == "🇨🇿 CS"
-    assert "#42" not in text_active
-    assert "to review" not in text_active
-    assert "Studying ahead" not in text_active
+def test_header_displays_review_age_forget_count_and_omits_card_id():
+    shown_ts = 1700000000
+    shown_dt = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
 
-    text_arch, _ = render_card_front(_make_card(is_archived=True), _make_user(), shown_ts=1700000000)
-    assert text_arch.splitlines()[0] == "🇨🇿 CS • 📦 Archived"
+    text_new, _ = render_card_front(_make_card(), _make_user(), shown_ts=shown_ts, reset_count=0)
+    assert text_new.splitlines()[0] == "🇨🇿 CS • new • ⚠️ 0"
+    assert "#42" not in text_new
+    assert "to review" not in text_new
+    assert "Studying ahead" not in text_new
+
+    text_recent, _ = render_card_front(_make_card(last_reviewed_at=shown_dt - timedelta(hours=5)), _make_user(), shown_ts=shown_ts, reset_count=1)
+    assert text_recent.splitlines()[0] == "🇨🇿 CS • recently • ⚠️ 1"
+
+    text_1d, _ = render_card_front(_make_card(last_reviewed_at=shown_dt - timedelta(days=1)), _make_user(), shown_ts=shown_ts, reset_count=0)
+    assert text_1d.splitlines()[0] == "🇨🇿 CS • 1d ago • ⚠️ 0"
+
+    text_500d, _ = render_card_back(_make_card(last_reviewed_at=shown_dt - timedelta(days=500)), shown_ts=shown_ts, reset_count=3)
+    assert text_500d.splitlines()[0] == "🇨🇿 CS • 500d ago • ⚠️ 3"
+
+    text_arch, _ = render_card_front(
+        _make_card(is_archived=True, last_reviewed_at=shown_dt - timedelta(days=3)),
+        _make_user(),
+        shown_ts=shown_ts,
+        reset_count=2,
+    )
+    assert text_arch.splitlines()[0] == "🇨🇿 CS • 3d ago • ⚠️ 2 • 📦 Archived"
 
 
 def test_front_keyboard_places_edit_back_on_top_and_show_answer_left_on_bottom():
     _, markup = render_card_front(_make_card(), _make_user(), shown_ts=1700000000, undo_id=10)
     assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["👀 Show Answer", "✅ Next"]]
     callbacks = _button_callbacks(markup)
-    assert "tr:r:42:1700000000" in callbacks
+    assert "tr:n:42:1700000000" in callbacks
     assert all("sk" not in cb for cb in callbacks)
 
     _, markup_no_undo = render_card_front(_make_card(), _make_user(), shown_ts=1700000000, undo_id=0)

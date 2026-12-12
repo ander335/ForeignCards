@@ -10,7 +10,7 @@ from core.logger_config import logger
 from db.db_utils import create_db_engine
 from db.models import Base, Card, CardReview, Language, PromptSide, ReviewRating, User
 from services.card_parser import ParsedCard
-from services.scheduler import compute_review_transition, ensure_utc
+from services.scheduler import ACTIVE_RECENCY_DAYS, compute_review_transition, ensure_utc
 
 engine = None
 Session = None
@@ -223,16 +223,82 @@ def search_cards(user_id: int, query_text: str, language: Optional[Language] = N
 
 # --- Training & Review Operations ---
 
-def get_study_candidates(user_id: int, language: Language, limit: int = 20) -> List[Card]:
-    # Fetch top K active cards ordered by due_at ASC, id ASC for the scheduler.
+def get_card_forget_count(card_id: int) -> int:
+    # Count reviews where this card was shown and graded 'forgot' (streak reset or kept at 0).
     with db_session() as session:
-        return (
-            session.query(Card)
-            .filter_by(user_id=user_id, language=language, is_archived=False)
+        return int(
+            session.query(func.count(CardReview.id))
+            .filter(CardReview.card_id == card_id, CardReview.rating == ReviewRating.FORGOT)
+            .scalar()
+            or 0
+        )
+
+
+def get_deck_review_count(user_id: int, language: Language) -> int:
+    # Count graded reviews for a user's language deck for stateless 3:1 recent/old cadence.
+    with db_session() as session:
+        return int(
+            session.query(func.count(CardReview.id))
+            .join(Card, Card.id == CardReview.card_id)
+            .filter(Card.user_id == user_id, Card.language == language, CardReview.rating != ReviewRating.SKIP)
+            .scalar()
+            or 0
+        )
+
+
+def get_study_candidates(
+    user_id: int,
+    language: Language,
+    limit: int = 30,
+    now: Optional[datetime] = None,
+) -> List[Card]:
+    # Fetch active candidates: expired relearning, recent low-streak due cards, stalest old-deck due cards, and ahead fallback.
+    now_utc = ensure_utc(now or datetime.now(timezone.utc))
+    recent_cutoff = now_utc - timedelta(days=ACTIVE_RECENCY_DAYS)
+    staleness = func.coalesce(Card.last_reviewed_at, Card.created_at)
+    with db_session() as session:
+        base = session.query(Card).filter_by(user_id=user_id, language=language, is_archived=False)
+        relearning = (
+            base.filter(Card.due_at <= now_utc, Card.interval_days == 0.0, Card.last_reviewed_at.isnot(None))
+            .order_by(Card.due_at.asc(), Card.id.asc())
+            .limit(5)
+            .all()
+        )
+        recent_active = (
+            base.filter(
+                Card.due_at <= now_utc,
+                Card.last_reviewed_at.isnot(None),
+                Card.last_reviewed_at >= recent_cutoff,
+                Card.streak <= 1,
+            )
             .order_by(Card.due_at.asc(), Card.id.asc())
             .limit(limit)
             .all()
         )
+        due = (
+            base.filter(Card.due_at <= now_utc)
+            .order_by(staleness.asc(), Card.due_at.asc(), Card.id.asc())
+            .limit(limit)
+            .all()
+        )
+        combined: List[Card] = []
+        seen_ids = set()
+        for card in relearning + recent_active + due:
+            if card.id not in seen_ids:
+                seen_ids.add(card.id)
+                combined.append(card)
+        if len(combined) < limit:
+            ahead = (
+                base.filter(Card.due_at > now_utc)
+                .order_by(Card.due_at.asc(), staleness.asc(), Card.id.asc())
+                .limit(limit - len(combined))
+                .all()
+            )
+            for card in ahead:
+                if card.id not in seen_ids:
+                    seen_ids.add(card.id)
+                    combined.append(card)
+        return combined
 
 
 def apply_review(
@@ -242,12 +308,13 @@ def apply_review(
     prompt_side: PromptSide,
     shown_at: datetime,
     now: Optional[datetime] = None,
+    instant: bool = False,
 ) -> Tuple[Optional[Card], Optional[CardReview]]:
     # Grade a card atomically, enforcing double-tap guard and logging a full CardReview row.
     with db_session(commit=True) as session:
         card = session.query(Card).filter_by(id=card_id, user_id=user_id).first()
         if not card: raise ValueError(f"Card #{card_id} not found for user {user_id}")
-        transition = compute_review_transition(card, rating, shown_at, now=now)
+        transition = compute_review_transition(card, rating, shown_at, now=now, instant=instant)
         if transition is None:
             logger.info(f"Ignored duplicate review tap on card #{card_id} for user {user_id}")
             return None, None
@@ -272,7 +339,7 @@ def apply_review(
         session.add(review)
         session.flush()
         logger.info(
-            f"Reviewed card #{card.id} ({rating.value}, side={prompt_side.value}, dur={transition.duration_ms}ms): "
+            f"Reviewed card #{card.id} ({rating.value}, instant={instant}, side={prompt_side.value}, dur={transition.duration_ms}ms): "
             f"streak {transition.prev_streak}->{transition.new_streak}, "
             f"interval {transition.prev_interval_days}->{transition.new_interval_days}d, "
             f"ease {transition.prev_ease}->{transition.new_ease}"

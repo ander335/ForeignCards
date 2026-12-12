@@ -11,13 +11,15 @@ from core.logger_config import logger
 from db.db import (
     apply_review,
     get_card,
+    get_card_forget_count,
+    get_deck_review_count,
     get_study_candidates,
     get_user,
     set_card_archived,
     undo_review,
 )
 from db.models import Card, Language, PromptSide, ReviewRating, User
-from services.scheduler import ensure_utc, format_interval, pick_next_card
+from services.scheduler import OLD_DECK_CADENCE, ensure_utc, format_interval, pick_next_card
 
 LANGUAGE_META = {
     Language.ENGLISH: ("🇬🇧", "EN", "English"),
@@ -32,10 +34,23 @@ def format_lang_badge(language: Language) -> str:
     return f"{flag} {code}"
 
 
-def _build_header(card: Card) -> str:
-    # Build compact card header with language badge and optional archived tag.
-    badge = format_lang_badge(card.language)
-    return f"{badge} • 📦 Archived" if card.is_archived else badge
+def _format_last_reviewed(last_reviewed_at: Optional[datetime], shown_ts: int) -> str:
+    # Format review recency as 'new', 'recently' (<1d), or '<N>d ago'.
+    if last_reviewed_at is None: return "new"
+    shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+    elapsed_days = int(max(0.0, (shown_at - ensure_utc(last_reviewed_at)).total_seconds()) // 86400)
+    return "recently" if elapsed_days < 1 else f"{elapsed_days}d ago"
+
+
+def _build_header(card: Card, shown_ts: int, reset_count: int = 0) -> str:
+    # Build compact card header with language, review recency, fail/0-streak count, and optional archived tag.
+    parts = [
+        format_lang_badge(card.language),
+        _format_last_reviewed(card.last_reviewed_at, shown_ts),
+        f"⚠️ {reset_count}",
+    ]
+    if card.is_archived: parts.append("📦 Archived")
+    return " • ".join(parts)
 
 
 def _build_utility_row(card: Card, undo_id: int) -> list[InlineKeyboardButton]:
@@ -46,21 +61,33 @@ def _build_utility_row(card: Card, undo_id: int) -> list[InlineKeyboardButton]:
     return row
 
 
-def render_card_front(card: Card, user: User, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
-    # Render front face (2-tap Show Answer, or 1-tap <tg-spoiler> reveal when user.use_spoiler is enabled).
-    if user.use_spoiler: return _render_spoiler_card(card, user, shown_ts, undo_id)
-    header = _build_header(card)
+def render_card_front(
+    card: Card,
+    user: User,
+    shown_ts: int,
+    undo_id: int = 0,
+    reset_count: int = 0,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    # Render front face (2-tap Show Answer / instant Next, or 1-tap <tg-spoiler> reveal when user.use_spoiler is enabled).
+    if user.use_spoiler: return _render_spoiler_card(card, user, shown_ts, undo_id, reset_count)
+    header = _build_header(card, shown_ts, reset_count)
     prompt = card.term if user.prompt_side == PromptSide.TERM else card.translation
     text = f"{header}\n\n<b>{html.escape(prompt)}</b>"
     top_row = _build_utility_row(card, undo_id)
     bottom_row = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ts}:{undo_id}")]
-    if not card.is_archived: bottom_row.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:r:{card.id}:{shown_ts}"))
+    if not card.is_archived: bottom_row.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:n:{card.id}:{shown_ts}"))
     return text, InlineKeyboardMarkup([top_row, bottom_row])
 
 
-def _render_spoiler_card(card: Card, user: User, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+def _render_spoiler_card(
+    card: Card,
+    user: User,
+    shown_ts: int,
+    undo_id: int = 0,
+    reset_count: int = 0,
+) -> Tuple[str, InlineKeyboardMarkup]:
     # Render 1-tap <tg-spoiler> card showing prompt and hidden answer with grading buttons immediately.
-    header = _build_header(card)
+    header = _build_header(card, shown_ts, reset_count)
     term_esc = html.escape(card.term)
     transl_esc = html.escape(card.translation)
     example_part = f"\n<blockquote><tg-spoiler>{html.escape(card.example)}</tg-spoiler></blockquote>" if card.example else ""
@@ -74,9 +101,9 @@ def _render_spoiler_card(card: Card, user: User, shown_ts: int, undo_id: int = 0
     return text, _build_grade_keyboard(card, shown_ts, undo_id)
 
 
-def render_card_back(card: Card, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+def render_card_back(card: Card, shown_ts: int, undo_id: int = 0, reset_count: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
     # Render full revealed flashcard with grading actions.
-    header = _build_header(card)
+    header = _build_header(card, shown_ts, reset_count)
     term_line = f"<b>{html.escape(card.term)}</b>"
     if card.transcription: term_line += f" <code>[{html.escape(card.transcription)}]</code>"
     body = f"{term_line}\n{html.escape(card.translation)}"
@@ -128,8 +155,11 @@ async def show_next_card(
 ) -> None:
     # Pick and render the next study card for user.active_language in place or as a new message.
     now = datetime.now(timezone.utc)
-    candidates = get_study_candidates(user.user_id, user.active_language, limit=20)
-    card = pick_next_card(candidates, now=now, last_card_id=last_card_id, exclude_card_id=exclude_card_id)
+    candidates = get_study_candidates(user.user_id, user.active_language, limit=30, now=now)
+    prefer_old = (get_deck_review_count(user.user_id, user.active_language) % OLD_DECK_CADENCE) == 0
+    card = pick_next_card(
+        candidates, now=now, last_card_id=last_card_id, exclude_card_id=exclude_card_id, prefer_old=prefer_old
+    )
     if not card:
         _, _, lang_name = LANGUAGE_META[user.active_language]
         text = (
@@ -139,7 +169,8 @@ async def show_next_card(
         await _safe_edit_or_send(update, text, send_new=send_new)
         return
     shown_ts = int(now.timestamp())
-    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id)
+    reset_count = get_card_forget_count(card.id)
+    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
     await _safe_edit_or_send(update, text, reply_markup=markup, send_new=send_new)
 
 
@@ -150,7 +181,8 @@ async def show_specific_card(update: Update, user: User, card_id: int, undo_id: 
         await _safe_edit_or_send(update, f"Card #{card_id} not found.")
         return
     shown_ts = int(datetime.now(timezone.utc).timestamp())
-    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id)
+    reset_count = get_card_forget_count(card.id)
+    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
     await _safe_edit_or_send(update, text, reply_markup=markup)
 
 
@@ -164,7 +196,7 @@ async def train_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_us
 
 
 async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
-    # Stateless callback router for tr:* training actions (go, new, sh, r, f, un, ar, vw).
+    # Stateless callback router for tr:* training actions (go, new, sh, n, r, f, un, ar, vw).
     query = update.callback_query
     if not await check_user_access(update, context):
         await query.answer()
@@ -187,16 +219,18 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer("Card not found.", show_alert=True)
             return
         await query.answer()
-        text, markup = render_card_back(card, shown_ts=shown_ts, undo_id=undo_id)
+        reset_count = get_card_forget_count(card.id)
+        text, markup = render_card_back(card, shown_ts=shown_ts, undo_id=undo_id, reset_count=reset_count)
         await _safe_edit_or_send(update, text, reply_markup=markup)
         return
 
-    if action in ("r", "f"):
+    if action in ("n", "r", "f"):
         card_id, shown_ts = int(parts[2]), int(parts[3])
-        rating = ReviewRating.REMEMBER if action == "r" else ReviewRating.FORGOT
+        instant = action == "n"
+        rating = ReviewRating.FORGOT if action == "f" else ReviewRating.REMEMBER
         shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
         try:
-            updated_card, review = apply_review(user.user_id, card_id, rating, user.prompt_side, shown_at)
+            updated_card, review = apply_review(user.user_id, card_id, rating, user.prompt_side, shown_at, instant=instant)
         except ValueError as e:
             logger.warning(f"Review failed for card #{card_id}: {e}")
             await query.answer("Card no longer exists.", show_alert=True)
