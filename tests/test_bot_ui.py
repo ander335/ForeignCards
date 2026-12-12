@@ -1,28 +1,45 @@
 # Unit tests for bot keyboard layouts and pure UI rendering helpers.
 
 from datetime import datetime, timedelta, timezone
+import pytest
 
 from bot.cards_manage import _render_edit_menu
 from bot.menu import _render_settings
-from bot.train import render_card_back, render_card_front
+from bot.train import (
+    format_translations_block,
+    format_translations_inline,
+    render_card_back,
+    render_card_front,
+)
 from db.models import Card, Language, PromptSide, User
 
 
-def _make_card(is_archived: bool = False, last_reviewed_at: datetime = None) -> Card:
+def _make_card(
+    is_archived: bool = False,
+    last_reviewed_at: datetime = None,
+    *,
+    translations=None,
+    context: str = None,
+    transcription: str = None,
+    example: str = None,
+) -> Card:
     now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
     return Card(
         id=42,
         user_id=98336105,
         language=Language.CZECH,
         term="pomsta",
-        translation="месть",
+        translations=translations or ["месть"],
+        context=context,
+        transcription=transcription,
+        example=example,
         is_archived=is_archived,
         last_reviewed_at=last_reviewed_at,
         created_at=now,
     )
 
 
-def _make_user(use_spoiler: bool = False) -> User:
+def _make_user(use_spoiler: bool = False, prompt_side: PromptSide = PromptSide.TRANSLATION) -> User:
     now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
     return User(
         user_id=98336105,
@@ -30,7 +47,7 @@ def _make_user(use_spoiler: bool = False) -> User:
         is_authorized=True,
         approval_requested=False,
         active_language=Language.CZECH,
-        prompt_side=PromptSide.TRANSLATION,
+        prompt_side=prompt_side,
         use_spoiler=use_spoiler,
         created_at=now,
     )
@@ -46,6 +63,50 @@ def _button_callbacks(markup):
 
 def _row_texts(markup):
     return [[btn.text for btn in row] for row in markup.inline_keyboard]
+
+
+def test_format_translations_helpers_and_escaping():
+    assert format_translations_block(["месть"]) == "месть"
+    assert format_translations_block(["месть"], bold=True) == "<b>месть</b>"
+    assert format_translations_block(["месть"], spoiler=True) == "<tg-spoiler>месть</tg-spoiler>"
+    assert format_translations_block(["миска", "чашка"]) == "• миска\n• чашка"
+    assert format_translations_block(["у", "возле"], "послелог", bold=True) == "• <b>у</b>\n• <b>возле</b>\n<i>(послелог)</i>"
+    assert (
+        format_translations_block(["у", "возле"], "послелог", spoiler=True)
+        == "• <tg-spoiler>у</tg-spoiler>\n• <tg-spoiler>возле</tg-spoiler>\n<tg-spoiler><i>(послелог)</i></tg-spoiler>"
+    )
+    assert format_translations_block(["a<b", "c&d"], "x>y") == "• a&lt;b\n• c&amp;d\n<i>(x&gt;y)</i>"
+    assert format_translations_inline(["a<b", "c"], "x>y") == "a&lt;b, c <i>(x&gt;y)</i>"
+    assert format_translations_inline(["a<b", "c"], "x>y", html_escape=False) == "a<b, c (x>y)"
+    with pytest.raises(ValueError):
+        format_translations_block([])
+
+
+def test_translations_and_context_visibility_across_faces():
+    card = _make_card(translations=["у", "возле"], context="послелог", transcription="tr", example="Ex")
+    ts = 1700000000
+
+    # Term front (2-tap): context is hidden until reveal.
+    term_front, _ = render_card_front(card, _make_user(use_spoiler=False, prompt_side=PromptSide.TERM), shown_ts=ts)
+    assert "<b>pomsta</b>" in term_front
+    assert "послелог" not in term_front
+
+    # Translation front (2-tap): shows bulleted bold meanings + italic context.
+    tr_front, _ = render_card_front(card, _make_user(use_spoiler=False, prompt_side=PromptSide.TRANSLATION), shown_ts=ts)
+    assert "• <b>у</b>\n• <b>возле</b>\n<i>(послелог)</i>" in tr_front
+
+    # Back face: shows bulleted meanings + italic context.
+    back_text, _ = render_card_back(card, shown_ts=ts)
+    assert "• у\n• возле\n<i>(послелог)</i>" in back_text
+
+    # Spoiler Term side: transcription + spoiler bulleted meanings + spoiler context.
+    sp_term, _ = render_card_front(card, _make_user(use_spoiler=True, prompt_side=PromptSide.TERM), shown_ts=ts)
+    assert "<tg-spoiler>[tr]</tg-spoiler>\n• <tg-spoiler>у</tg-spoiler>\n• <tg-spoiler>возле</tg-spoiler>\n<tg-spoiler><i>(послелог)</i></tg-spoiler>" in sp_term
+
+    # Spoiler Translation side: visible bulleted bold meanings + italic context, hidden term.
+    sp_tr, _ = render_card_front(card, _make_user(use_spoiler=True, prompt_side=PromptSide.TRANSLATION), shown_ts=ts)
+    assert "• <b>у</b>\n• <b>возле</b>\n<i>(послелог)</i>" in sp_tr
+    assert "<tg-spoiler>pomsta [tr]</tg-spoiler>" in sp_tr
 
 
 def test_header_displays_review_age_forget_count_and_omits_card_id():
@@ -94,17 +155,14 @@ def test_grade_keyboard_uses_warning_icon_and_contextual_forgot_label():
     shown_ts = 1700000000
     shown_dt = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
 
-    # Never reviewed -> ⚠️ Forgot
     text, markup = render_card_back(_make_card(is_archived=False), shown_ts=shown_ts, undo_id=10)
     assert "#42" not in text
     assert _row_texts(markup) == [["✏️ Edit", "↩️ Back"], ["⚠️ Forgot", "✅ Remember"]]
     assert all("Archive" not in t for t in _button_texts(markup))
 
-    # Reviewed >= 24h ago -> ⚠️ Forgot
     _, markup_24h = render_card_back(_make_card(last_reviewed_at=shown_dt - timedelta(days=1)), shown_ts=shown_ts, undo_id=10)
     assert _row_texts(markup_24h) == [["✏️ Edit", "↩️ Back"], ["⚠️ Forgot", "✅ Remember"]]
 
-    # Reviewed < 24h ago (e.g. 5 minutes ago) -> ⚠️ Don't remember
     _, markup_recent = render_card_back(_make_card(last_reviewed_at=shown_dt - timedelta(minutes=5)), shown_ts=shown_ts, undo_id=10)
     assert _row_texts(markup_recent) == [["✏️ Edit", "↩️ Back"], ["⚠️ Don't remember", "✅ Remember"]]
 
@@ -130,12 +188,22 @@ def test_grade_keyboard_shows_unarchive_only_when_archived():
     assert "♻️ Unarchive" in _button_texts(markup)
 
 
-def test_edit_menu_contains_archive_for_active_and_unarchive_for_archived():
-    _, active_markup = _render_edit_menu(_make_card(is_archived=False))
+def test_edit_menu_displays_translations_context_and_buttons():
+    text_single, active_markup = _render_edit_menu(_make_card(is_archived=False))
+    assert "<b>Translations:</b> месть" in text_single
+    assert "<b>Context:</b> <i>none</i>" in text_single
+    assert "Translations" in _button_texts(active_markup)
+    assert "Context" in _button_texts(active_markup)
+    assert "ed:f:42:translations" in _button_callbacks(active_markup)
+    assert "ed:f:42:context" in _button_callbacks(active_markup)
     assert "📦 Archive (Hide)" in _button_texts(active_markup)
     assert "tr:ar:42" in _button_callbacks(active_markup)
 
-    _, archived_markup = _render_edit_menu(_make_card(is_archived=True))
+    text_multi, archived_markup = _render_edit_menu(
+        _make_card(is_archived=True, translations=["у", "возле"], context="послелог")
+    )
+    assert "<b>Translations:</b>\n• у\n• возле" in text_multi
+    assert "<b>Context:</b> послелог" in text_multi
     assert "♻️ Unarchive" in _button_texts(archived_markup)
     assert "ed:un:42" in _button_callbacks(archived_markup)
 

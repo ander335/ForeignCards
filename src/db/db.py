@@ -2,8 +2,8 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Sequence, Tuple
-from sqlalchemy import func, or_
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+from sqlalchemy import exists, func, literal, or_, select
 from sqlalchemy.orm import sessionmaker
 
 from core.logger_config import logger
@@ -15,7 +15,19 @@ from services.scheduler import ACTIVE_RECENCY_DAYS, compute_review_transition, e
 engine = None
 Session = None
 
-EDITABLE_CARD_FIELDS = {"term", "translation", "transcription", "example"}
+EDITABLE_CARD_FIELDS = {"term", "translations", "context", "transcription", "example"}
+
+
+def _validate_translations_list(values: object) -> List[str]:
+    # Validate and trim a non-empty list/tuple of non-empty translation strings.
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError("Field 'translations' must be a non-empty list of strings")
+    cleaned: List[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Field 'translations' cannot contain empty items")
+        cleaned.append(item.strip())
+    return cleaned
 
 
 def init_db(url: Optional[str] = None) -> None:
@@ -155,11 +167,14 @@ def add_cards(user_id: int, language: Language, entries: Sequence[ParsedCard], n
     created: List[Card] = []
     with db_session(commit=True) as session:
         for entry in entries:
+            translations = _validate_translations_list(entry.translations)
+            ctx = entry.context.strip() if entry.context and entry.context.strip() else None
             card = Card(
                 user_id=user_id,
                 language=language,
                 term=entry.term,
-                translation=entry.translation,
+                translations=translations,
+                context=ctx,
                 transcription=entry.transcription,
                 example=entry.example,
                 due_at=ts,
@@ -183,12 +198,17 @@ def delete_cards_by_ids(user_id: int, card_ids: Sequence[int]) -> int:
         return len(cards)
 
 
-def update_card_field(user_id: int, card_id: int, field: str, value: Optional[str]) -> Optional[Card]:
-    # Update a single editable text field on a user's card.
+def update_card_field(user_id: int, card_id: int, field: str, value: Union[None, str, Sequence[str]]) -> Optional[Card]:
+    # Update a single editable field on a user's card with strict boundary validation.
     if field not in EDITABLE_CARD_FIELDS: raise ValueError(f"Unsupported card field: {field}")
-    if field in ("term", "translation") and (not value or not value.strip()):
-        raise ValueError(f"Field '{field}' cannot be empty")
-    normalized = value.strip() if value and value.strip() else None
+    if field == "translations":
+        normalized: Union[None, str, List[str]] = _validate_translations_list(value)
+    elif field == "term":
+        if not isinstance(value, str) or not value.strip(): raise ValueError("Field 'term' cannot be empty")
+        normalized = value.strip()
+    else:
+        if value is not None and not isinstance(value, str): raise ValueError(f"Field '{field}' must be a string or None")
+        normalized = value.strip() if value and value.strip() else None
     with db_session(commit=True) as session:
         card = session.query(Card).filter_by(id=card_id, user_id=user_id).first()
         if not card: return None
@@ -210,12 +230,16 @@ def set_card_archived(user_id: int, card_id: int, archived: bool = True) -> Opti
 
 
 def search_cards(user_id: int, query_text: str, language: Optional[Language] = None, limit: int = 10) -> List[Card]:
-    # Case-insensitive ILIKE search across term and translation for a user.
+    # Case-insensitive ILIKE search across term, translations JSON elements, and context for a user.
     pattern = f"%{query_text.strip()}%"
     with db_session() as session:
+        dialect = session.get_bind().dialect.name
+        array_fn = func.jsonb_array_elements_text if dialect == "postgresql" else func.json_each
+        elem = array_fn(Card.translations).table_valued("value").alias("m")
+        translation_match = exists(select(literal(1)).select_from(elem).where(elem.c.value.ilike(pattern)))
         query = session.query(Card).filter(
             Card.user_id == user_id,
-            or_(Card.term.ilike(pattern), Card.translation.ilike(pattern)),
+            or_(Card.term.ilike(pattern), translation_match, Card.context.ilike(pattern)),
         )
         if language is not None: query = query.filter(Card.language == language)
         return query.order_by(Card.is_archived.asc(), Card.id.desc()).limit(limit).all()

@@ -7,16 +7,19 @@ from typing import Dict, List, Optional, Type
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum as SQLEnum,
     Float,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -82,8 +85,10 @@ class Card(Base):
     language: Mapped[Language] = mapped_column(SQLEnum(Language, native_enum=False, length=5, values_callable=_enum_values), nullable=False)
     # Foreign word, phrase, or idiom being learned (legacy: Word).
     term: Mapped[str] = mapped_column(Text, nullable=False)
-    # Meaning/translation in the user's native language (legacy: Transl).
-    translation: Mapped[str] = mapped_column(Text, nullable=False)
+    # Ordered non-empty list of meanings/translations in the user's native language (legacy: Transl).
+    translations: Mapped[List[str]] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False)
+    # Optional parenthetical disambiguation/grammar context note (NULL when absent).
+    context: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Optional phonetic transcription or pronunciation hint (legacy: Transc; NULL when absent).
     transcription: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Optional example sentence showing usage in context (NULL when absent).
@@ -107,6 +112,10 @@ class Card(Base):
     reviews: Mapped[List["CardReview"]] = relationship("CardReview", back_populates="card", cascade="all, delete-orphan")
 
     __table_args__ = (
+        CheckConstraint(
+            "jsonb_typeof(translations) = 'array' AND jsonb_array_length(translations) >= 1",
+            name="ck_cards_translations_non_empty",
+        ).ddl_if(dialect="postgresql"),
         Index("ix_cards_study_queue", "user_id", "language", "is_archived", "due_at", "id"),
         Index("ix_cards_lookup_term", "user_id", "language", "term"),
     )

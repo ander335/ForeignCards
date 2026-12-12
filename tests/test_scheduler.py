@@ -36,7 +36,7 @@ def _make_card(
         user_id=1234567890123,
         language=Language.CZECH,
         term=f"term_{card_id}",
-        translation=f"transl_{card_id}",
+        translations=[f"transl_{card_id}"],
         streak=streak,
         interval_days=interval_days,
         ease_factor=ease_factor,
@@ -200,7 +200,7 @@ def test_db_apply_review_and_undo_roundtrip():
     db_module.init_db("sqlite:///:memory:")
     t0 = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
     user = db_module.create_user_if_missing(98336105, "Tester", is_authorized=True)
-    cards = db_module.add_cards(user.user_id, Language.CZECH, [ParsedCard(term="ahoj", translation="привет")], now=t0)
+    cards = db_module.add_cards(user.user_id, Language.CZECH, [ParsedCard(term="ahoj", translations=("привет",))], now=t0)
     card = cards[0]
 
     # Verify canonical lowercase enum values stored in DB (not enum member names).
@@ -235,7 +235,7 @@ def test_db_forget_count_instant_next_and_staleness_candidates():
     c1, c2 = db_module.add_cards(
         user.user_id,
         Language.CZECH,
-        [ParsedCard(term="ahoj", translation="привет"), ParsedCard(term="díky", translation="спасибо")],
+        [ParsedCard(term="ahoj", translations=("привет",)), ParsedCard(term="díky", translations=("спасибо",))],
         now=t0,
     )
 

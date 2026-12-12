@@ -2,7 +2,7 @@
 
 import html
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
@@ -32,6 +32,41 @@ def format_lang_badge(language: Language) -> str:
     # Format compact flag + ISO code badge (e.g. '🇨🇿 CS').
     flag, code, _ = LANGUAGE_META[language]
     return f"{flag} {code}"
+
+
+def format_translations_block(
+    translations: Sequence[str],
+    context: Optional[str] = None,
+    *,
+    bold: bool = False,
+    spoiler: bool = False,
+) -> str:
+    # Render 1 meaning inline or 2+ meanings as bullets, with optional italic '(context)' line.
+    if not translations: raise ValueError("Card translations cannot be empty")
+    def _wrap(text: str, *, apply_bold: bool = False) -> str:
+        out = f"<b>{text}</b>" if apply_bold else text
+        return f"<tg-spoiler>{out}</tg-spoiler>" if spoiler else out
+    items = [_wrap(html.escape(m), apply_bold=bold) for m in translations]
+    block = items[0] if len(items) == 1 else "\n".join(f"• {item}" for item in items)
+    if context:
+        ctx_html = f"<i>({html.escape(context)})</i>"
+        block += f"\n{_wrap(ctx_html)}"
+    return block
+
+
+def format_translations_inline(
+    translations: Sequence[str],
+    context: Optional[str] = None,
+    *,
+    html_escape: bool = True,
+) -> str:
+    # Render single-line comma-separated meanings with optional trailing context note.
+    if not translations: raise ValueError("Card translations cannot be empty")
+    if html_escape:
+        joined = ", ".join(html.escape(m) for m in translations)
+        return f"{joined} <i>({html.escape(context)})</i>" if context else joined
+    joined = ", ".join(translations)
+    return f"{joined} ({context})" if context else joined
 
 
 def _format_last_reviewed(last_reviewed_at: Optional[datetime], shown_ts: int) -> str:
@@ -71,8 +106,12 @@ def render_card_front(
     # Render front face (2-tap Show Answer / instant Next, or 1-tap <tg-spoiler> reveal when user.use_spoiler is enabled).
     if user.use_spoiler: return _render_spoiler_card(card, user, shown_ts, undo_id, reset_count)
     header = _build_header(card, shown_ts, reset_count)
-    prompt = card.term if user.prompt_side == PromptSide.TERM else card.translation
-    text = f"{header}\n\n<b>{html.escape(prompt)}</b>"
+    prompt_body = (
+        f"<b>{html.escape(card.term)}</b>"
+        if user.prompt_side == PromptSide.TERM
+        else format_translations_block(card.translations, card.context, bold=True)
+    )
+    text = f"{header}\n\n{prompt_body}"
     top_row = _build_utility_row(card, undo_id)
     bottom_row = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ts}:{undo_id}")]
     if not card.is_archived: bottom_row.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:n:{card.id}:{shown_ts}"))
@@ -89,15 +128,15 @@ def _render_spoiler_card(
     # Render 1-tap <tg-spoiler> card showing prompt and hidden answer with grading buttons immediately.
     header = _build_header(card, shown_ts, reset_count)
     term_esc = html.escape(card.term)
-    transl_esc = html.escape(card.translation)
     example_part = f"\n<blockquote><tg-spoiler>{html.escape(card.example)}</tg-spoiler></blockquote>" if card.example else ""
     if user.prompt_side == PromptSide.TERM:
-        answer_lines = f"<tg-spoiler>{transl_esc}</tg-spoiler>"
+        answer_lines = format_translations_block(card.translations, card.context, spoiler=True)
         if card.transcription: answer_lines = f"<tg-spoiler>[{html.escape(card.transcription)}]</tg-spoiler>\n{answer_lines}"
         text = f"{header}\n\n<b>{term_esc}</b>\n\n{answer_lines}{example_part}"
     else:
+        prompt_block = format_translations_block(card.translations, card.context, bold=True)
         term_reveal = f"{term_esc} [{html.escape(card.transcription)}]" if card.transcription else term_esc
-        text = f"{header}\n\n<b>{transl_esc}</b>\n\n<tg-spoiler>{term_reveal}</tg-spoiler>{example_part}"
+        text = f"{header}\n\n{prompt_block}\n\n<tg-spoiler>{term_reveal}</tg-spoiler>{example_part}"
     return text, _build_grade_keyboard(card, shown_ts, undo_id)
 
 
@@ -106,7 +145,7 @@ def render_card_back(card: Card, shown_ts: int, undo_id: int = 0, reset_count: i
     header = _build_header(card, shown_ts, reset_count)
     term_line = f"<b>{html.escape(card.term)}</b>"
     if card.transcription: term_line += f" <code>[{html.escape(card.transcription)}]</code>"
-    body = f"{term_line}\n{html.escape(card.translation)}"
+    body = f"{term_line}\n{format_translations_block(card.translations, card.context)}"
     if card.example: body += f"\n\n<blockquote>{html.escape(card.example)}</blockquote>"
     return f"{header}\n\n{body}", _build_grade_keyboard(card, shown_ts, undo_id)
 

@@ -4,6 +4,7 @@ import argparse
 import datetime
 import enum
 import gzip
+import json
 import os
 import sys
 import time
@@ -24,6 +25,9 @@ def format_sql_literal(val) -> str:
     if isinstance(val, enum.Enum): val = val.value
     if isinstance(val, bool): return "TRUE" if val else "FALSE"
     if isinstance(val, (int, float)): return str(val)
+    if isinstance(val, (list, dict)):
+        escaped_json = json.dumps(val, ensure_ascii=False).replace("'", "''")
+        return f"'{escaped_json}'::jsonb"
     if isinstance(val, (datetime.datetime, datetime.date)): return f"'{val.isoformat()}'"
     escaped = str(val).replace("'", "''")
     return f"'{escaped}'"

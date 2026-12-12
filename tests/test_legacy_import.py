@@ -30,7 +30,7 @@ def _create_synthetic_legacy_db(path: str) -> None:
         "INSERT INTO Cards VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             (10, "dog", "собака", "дог", 0, "", 0),
-            (25, "talo", "дом", "", 2, None, 1),
+            (25, "talo", "дом, здание (сущ.)", "", 2, None, 1),
             (42, "ahoj", "привет", "агой", 1, "Ahoj všichni!", 2),
             (77, "strom", "дерево", "", 8, "", 2),
             (99, "svět", "мир", "", 20, "", 2),
@@ -94,8 +94,12 @@ def test_import_legacy_sqlite_end_to_end(tmp_path):
 
         cards = {c["id"]: c for c in conn.execute(select(Card)).mappings().all()}
         assert set(cards.keys()) == {10, 25, 42, 77, 99}
+        assert cards[10]["translations"] == ["собака"]
+        assert cards[10]["context"] is None
         assert cards[10]["transcription"] == "дог"
         assert cards[10]["example"] is None
+        assert cards[25]["translations"] == ["дом", "здание"]
+        assert cards[25]["context"] == "сущ."
         assert cards[25]["transcription"] is None
         assert cards[42]["example"] == "Ahoj všichni!"
 

@@ -3,12 +3,19 @@
 import html
 import re
 from datetime import datetime, timezone
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple, Union
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from bot.train import LANGUAGE_META, format_lang_badge, render_card_front, show_specific_card
+from bot.train import (
+    LANGUAGE_META,
+    format_lang_badge,
+    format_translations_block,
+    format_translations_inline,
+    render_card_front,
+    show_specific_card,
+)
 from core.logger_config import logger
 from core.security_utils import InputValidator
 from db.db import (
@@ -24,6 +31,7 @@ from db.db import (
 )
 from db.models import Card, Language, User
 from services.card_parser import (
+    MAX_CONTEXT_LEN,
     MAX_EXAMPLE_LEN,
     MAX_TERM_LEN,
     MAX_TRANSCRIPTION_LEN,
@@ -32,12 +40,14 @@ from services.card_parser import (
     has_card_delimiter,
     parse_card_line,
     parse_card_lines,
+    parse_translations,
 )
 
-_EDIT_PROMPT_RE = re.compile(r"Edit (term|translation|transcription|example) for card #(\d+)(?: \[m:(\d+)\])?")
+_EDIT_PROMPT_RE = re.compile(r"Edit (term|translations|context|transcription|example) for card #(\d+)(?: \[m:(\d+)\])?")
 _FIELD_MAX_LEN = {
     "term": MAX_TERM_LEN,
-    "translation": MAX_TRANSLATION_LEN,
+    "translations": MAX_TRANSLATION_LEN,
+    "context": MAX_CONTEXT_LEN,
     "transcription": MAX_TRANSCRIPTION_LEN,
     "example": MAX_EXAMPLE_LEN,
 }
@@ -45,12 +55,18 @@ _FIELD_MAX_LEN = {
 
 def _render_edit_menu(card: Card) -> Tuple[str, InlineKeyboardMarkup]:
     # Render 1-field Edit selector menu with current card values and hard-delete option.
+    if len(card.translations) == 1:
+        transl_line = f"<b>Translations:</b> {html.escape(card.translations[0])}"
+    else:
+        transl_line = f"<b>Translations:</b>\n{format_translations_block(card.translations)}"
+    ctx = html.escape(card.context) if card.context else "<i>none</i>"
     transc = html.escape(card.transcription) if card.transcription else "<i>none</i>"
     example = html.escape(card.example) if card.example else "<i>none</i>"
     text = (
         f"✏️ <b>Edit Card #{card.id}</b> ({format_lang_badge(card.language)})\n\n"
         f"<b>Term:</b> {html.escape(card.term)}\n"
-        f"<b>Translation:</b> {html.escape(card.translation)}\n"
+        f"{transl_line}\n"
+        f"<b>Context:</b> {ctx}\n"
         f"<b>Transcription:</b> {transc}\n"
         f"<b>Example:</b> {example}"
     )
@@ -62,17 +78,20 @@ def _render_edit_menu(card: Card) -> Tuple[str, InlineKeyboardMarkup]:
     markup = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("Term", callback_data=f"ed:f:{card.id}:term"),
-            InlineKeyboardButton("Translation", callback_data=f"ed:f:{card.id}:translation"),
+            InlineKeyboardButton("Translations", callback_data=f"ed:f:{card.id}:translations"),
         ],
         [
+            InlineKeyboardButton("Context", callback_data=f"ed:f:{card.id}:context"),
             InlineKeyboardButton("Transcription", callback_data=f"ed:f:{card.id}:transcription"),
-            InlineKeyboardButton("Example", callback_data=f"ed:f:{card.id}:example"),
         ],
         [
+            InlineKeyboardButton("Example", callback_data=f"ed:f:{card.id}:example"),
             archive_btn,
-            InlineKeyboardButton("🗑 Delete", callback_data=f"ed:dc:{card.id}"),
         ],
-        [InlineKeyboardButton("⬅️ Back", callback_data=f"tr:vw:{card.id}")],
+        [
+            InlineKeyboardButton("🗑 Delete", callback_data=f"ed:dc:{card.id}"),
+            InlineKeyboardButton("⬅️ Back", callback_data=f"tr:vw:{card.id}"),
+        ],
     ])
     return text, markup
 
@@ -91,15 +110,22 @@ async def _handle_edit_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
     card_id = int(card_id_str)
     origin_msg_id = int(origin_msg_str) if origin_msg_str else None
     raw_value = update.message.text or ""
-    cleaned = InputValidator.sanitize_text(raw_value, max_length=_FIELD_MAX_LEN[field])
-
-    if field in ("transcription", "example") and cleaned.lower() in ("-", "clear", "none"):
-        new_value: Optional[str] = None
-    elif field in ("term", "translation") and not cleaned:
-        await update.message.reply_text(f"❌ {field.capitalize()} cannot be empty. Tap Edit to try again.")
-        return
+    new_value: Union[None, str, List[str]]
+    if field == "translations":
+        try:
+            new_value = list(parse_translations(raw_value))
+        except CardParseError as e:
+            await update.message.reply_text(f"❌ {html.escape(str(e))}. Tap Edit to try again.")
+            return
     else:
-        new_value = cleaned if cleaned else None
+        cleaned = InputValidator.sanitize_text(raw_value, max_length=_FIELD_MAX_LEN[field])
+        if field in ("context", "transcription", "example") and cleaned.lower() in ("-", "clear", "none"):
+            new_value = None
+        elif field == "term" and not cleaned:
+            await update.message.reply_text("❌ Term cannot be empty. Tap Edit to try again.")
+            return
+        else:
+            new_value = cleaned if cleaned else None
 
     updated = update_card_field(user.user_id, card_id, field, new_value)
     chat_id = update.effective_chat.id
@@ -149,7 +175,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         dismiss_markup = InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Dismiss", callback_data="cm:dx")]])
         await update.message.reply_text(
             f"❌ {html.escape(str(e))}\n\n"
-            "Format: <code>term. translation</code> or <code>term. translation. transcription. example</code>",
+            "Format: <code>term. meaning 1, meaning 2 (context)</code> or <code>term. translation. transcription. example</code>",
             parse_mode="HTML",
             reply_markup=dismiss_markup,
         )
@@ -165,7 +191,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             archived_tag = " (📦 Archived)" if dup.is_archived else ""
             dup_text = (
                 f"⚠️ Duplicate in {flag} {lang_name} (#{dup.id}{archived_tag}):\n"
-                f"<b>{html.escape(dup.term)}</b> — {html.escape(dup.translation)}"
+                f"<b>{html.escape(dup.term)}</b> — {format_translations_inline(dup.translations, dup.context)}"
             )
             markup = InlineKeyboardMarkup([[
                 InlineKeyboardButton("➕ Add Anyway", callback_data=f"cm:da:{lang.value}"),
@@ -177,7 +203,10 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         created = add_cards(user.user_id, lang, parsed_cards)
         card = created[0]
-        reply = f"✅ Added {flag} {lang_name} card #{card.id}:\n<b>{html.escape(card.term)}</b> — {html.escape(card.translation)}"
+        reply = (
+            f"✅ Added {flag} {lang_name} card #{card.id}:\n"
+            f"<b>{html.escape(card.term)}</b> — {format_translations_inline(card.translations, card.context)}"
+        )
         markup = InlineKeyboardMarkup([[
             InlineKeyboardButton("▶️ Train Now", callback_data="tr:new"),
             InlineKeyboardButton("✏️ Edit", callback_data=f"ed:m:{card.id}"),
@@ -239,7 +268,8 @@ async def handle_card_manage_callback(update: Update, context: ContextTypes.DEFA
             InlineKeyboardButton("↩️ Undo", callback_data=f"cm:ub:{card.id}:{card.id}"),
         ]])
         await query.edit_message_text(
-            f"✅ Added {flag} {lang_name} card #{card.id}:\n<b>{html.escape(card.term)}</b> — {html.escape(card.translation)}",
+            f"✅ Added {flag} {lang_name} card #{card.id}:\n"
+            f"<b>{html.escape(card.term)}</b> — {format_translations_inline(card.translations, card.context)}",
             parse_mode="HTML",
             reply_markup=markup,
         )
@@ -283,21 +313,30 @@ async def handle_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if action == "f":
         field = parts[3]
+        if field not in _FIELD_MAX_LEN:
+            await query.answer("Unknown field.", show_alert=True)
+            return
         card = get_card(card_id, user_id=user.user_id)
         if not card:
             await query.answer("Card not found.", show_alert=True)
             return
         await query.answer()
-        current_val = getattr(card, field)
-        current_line = f"\nCurrent: <code>{html.escape(current_val)}</code>" if current_val else "\nCurrent: <i>empty</i>"
-        clear_hint = " (send <code>-</code> to clear)" if field in ("transcription", "example") else ""
+        if field == "translations":
+            current_line = f"\nCurrent: <code>{html.escape(', '.join(card.translations))}</code>"
+            hint = " (comma-separated meanings)"
+            placeholder = "meaning 1, meaning 2"
+        else:
+            current_val = getattr(card, field)
+            current_line = f"\nCurrent: <code>{html.escape(current_val)}</code>" if current_val else "\nCurrent: <i>empty</i>"
+            hint = " (send <code>-</code> to clear)" if field in ("context", "transcription", "example") else ""
+            placeholder = f"New {field}..."
         origin_tag = f" [m:{query.message.message_id}]" if query.message else ""
-        prompt_text = f"✏️ Edit {field} for card #{card.id}{origin_tag}{current_line}\n\nReply with new value{clear_hint}:"
+        prompt_text = f"✏️ Edit {field} for card #{card.id}{origin_tag}{current_line}\n\nReply with new value{hint}:"
         await context.bot.send_message(
             chat_id=update.effective_chat.id,
             text=prompt_text,
             parse_mode="HTML",
-            reply_markup=ForceReply(selective=True, input_field_placeholder=f"New {field}..."),
+            reply_markup=ForceReply(selective=True, input_field_placeholder=placeholder),
         )
         return
 
@@ -338,7 +377,7 @@ async def handle_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def find_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
-    # Handle /find <query> command using case-insensitive ILIKE search across term and translation.
+    # Handle /find <query> command using case-insensitive ILIKE search across term, translations, and context.
     if not await check_user_access(update, context): return
     user = get_user(update.effective_user.id)
     if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
@@ -357,8 +396,9 @@ async def find_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_use
     for c in matches:
         flag, _, _ = LANGUAGE_META[c.language]
         arch = " 📦" if c.is_archived else ""
-        lines.append(f"• {flag} #{c.id}{arch} <b>{html.escape(c.term)}</b> — {html.escape(c.translation)}")
-        label = f"{flag} #{c.id} {c.term[:22]} — {c.translation[:22]}"
+        lines.append(f"• {flag} #{c.id}{arch} <b>{html.escape(c.term)}</b> — {format_translations_inline(c.translations, c.context)}")
+        transl_plain = format_translations_inline(c.translations, c.context, html_escape=False)
+        label = f"{flag} #{c.id} {c.term[:22]} — {transl_plain[:22]}"
         buttons.append([
             InlineKeyboardButton(label, callback_data=f"tr:vw:{c.id}"),
             InlineKeyboardButton("✏️", callback_data=f"ed:m:{c.id}"),

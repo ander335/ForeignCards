@@ -183,7 +183,7 @@ async def _post_init(app: Application) -> None:
             BotCommand("en", "Switch to English & train"),
             BotCommand("fi", "Switch to Finnish & train"),
             BotCommand("cs", "Switch to Czech & train"),
-            BotCommand("find", "Search cards by term or translation"),
+            BotCommand("find", "Search cards by term, translation, or context"),
             BotCommand("settings", "Deck, prompt side & spoiler mode"),
             BotCommand("stats", "Deck breakdown & review stats"),
             BotCommand("help", "How to add and study cards"),

@@ -16,6 +16,7 @@ sys.path[0] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 from core.logger_config import logger
 from db.db_utils import create_db_engine, get_database_url, mask_db_url
 from db.models import Base, Card, CardReview, Language, PromptSide, ReviewRating, User
+from services.card_parser import parse_translations_and_context
 from services.scheduler import MAX_EASE_FACTOR, MIN_EASE_FACTOR, ensure_utc
 
 MAX_VALID_DURATION_S = 30.0
@@ -223,8 +224,9 @@ def import_legacy_sqlite(
         if raw_card_lang not in LEGACY_LANGUAGE_MAP:
             raise ValueError(f"Card #{card_id} has unknown legacy Language: {raw_card_lang}")
         term = str(word).strip()
-        translation = str(transl).strip()
-        if not term or not translation: raise ValueError(f"Card #{card_id} has empty Word or Transl")
+        raw_transl = str(transl).strip()
+        if not term or not raw_transl: raise ValueError(f"Card #{card_id} has empty Word or Transl")
+        translations, context = parse_translations_and_context(raw_transl)
 
         card_views = views_by_card.get(card_id, [])
         reviews, final_ease, last_graded_at, first_view_at = replay_card_views(card_id, card_views)
@@ -236,7 +238,8 @@ def import_legacy_sqlite(
             "user_id": admin_user_id,
             "language": LEGACY_LANGUAGE_MAP[raw_card_lang],
             "term": term,
-            "translation": translation,
+            "translations": list(translations),
+            "context": context,
             "transcription": _normalize_optional_text(transc),
             "example": _normalize_optional_text(example),
             "streak": init_streak,
