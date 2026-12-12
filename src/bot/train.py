@@ -1,4 +1,4 @@
-# Single-message flashcard training loop with stateless callbacks, Show, Remember/Forgot, Skip, Undo, and Archive.
+# Single-message flashcard training loop with stateless callbacks: Show, Next/Remember, Forgot, Back, and Archive.
 
 import html
 from datetime import datetime, timezone
@@ -34,11 +34,19 @@ def format_lang_badge(language: Language) -> str:
 
 
 def _build_header(card: Card, due_count: int, is_ahead: bool) -> str:
-    # Build single-line card status header.
+    # Build single-line card status header without distracting card IDs.
     badge = format_lang_badge(card.language)
-    if card.is_archived: return f"{badge} • #{card.id} • 📦 Archived"
-    status = "✨ Ahead" if is_ahead else f"{due_count} due"
-    return f"{badge} • #{card.id} • {status}"
+    if card.is_archived: return f"{badge} • 📦 Archived"
+    status = "✨ Studying ahead" if is_ahead else f"{due_count} {'card' if due_count == 1 else 'cards'} to review"
+    return f"{badge} • {status}"
+
+
+def _build_utility_row(card: Card, undo_id: int) -> list[InlineKeyboardButton]:
+    # Build utility row with Edit on the left, optional Back in the middle, and Unarchive for archived cards.
+    row = [InlineKeyboardButton("✏️ Edit", callback_data=f"ed:m:{card.id}")]
+    if undo_id > 0: row.append(InlineKeyboardButton("↩️ Back", callback_data=f"tr:un:{undo_id}"))
+    if card.is_archived: row.append(InlineKeyboardButton("♻️ Unarchive", callback_data=f"ed:un:{card.id}"))
+    return row
 
 
 def render_card_front(card: Card, user: User, due_count: int, is_ahead: bool, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
@@ -48,13 +56,8 @@ def render_card_front(card: Card, user: User, due_count: int, is_ahead: bool, sh
     prompt = card.term if user.prompt_side == PromptSide.TERM else card.translation
     text = f"{header}\n\n<b>{html.escape(prompt)}</b>"
     row1 = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ts}:{undo_id}")]
-    row2 = []
-    if undo_id > 0: row2.append(InlineKeyboardButton("↩️ Undo", callback_data=f"tr:un:{undo_id}"))
-    row2.append(InlineKeyboardButton("✏️ Edit", callback_data=f"ed:m:{card.id}"))
-    if card.is_archived:
-        row2.append(InlineKeyboardButton("♻️ Unarchive", callback_data=f"ed:un:{card.id}"))
-    else:
-        row2.append(InlineKeyboardButton("⏭ Skip", callback_data=f"tr:sk:{card.id}:{undo_id}"))
+    row2 = _build_utility_row(card, undo_id)
+    if not card.is_archived: row2.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:r:{card.id}:{shown_ts}"))
     return text, InlineKeyboardMarkup([row1, row2])
 
 
@@ -71,7 +74,7 @@ def _render_spoiler_card(card: Card, user: User, due_count: int, is_ahead: bool,
     else:
         term_reveal = f"{term_esc} [{html.escape(card.transcription)}]" if card.transcription else term_esc
         text = f"{header}\n\n<b>{transl_esc}</b>\n\n<tg-spoiler>{term_reveal}</tg-spoiler>{example_part}"
-    return text, _build_grade_keyboard(card, shown_ts, undo_id, include_skip=True)
+    return text, _build_grade_keyboard(card, shown_ts, undo_id)
 
 
 def render_card_back(card: Card, due_count: int, is_ahead: bool, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
@@ -81,23 +84,17 @@ def render_card_back(card: Card, due_count: int, is_ahead: bool, shown_ts: int, 
     if card.transcription: term_line += f" <code>[{html.escape(card.transcription)}]</code>"
     body = f"{term_line}\n{html.escape(card.translation)}"
     if card.example: body += f"\n\n<blockquote>{html.escape(card.example)}</blockquote>"
-    return f"{header}\n\n{body}", _build_grade_keyboard(card, shown_ts, undo_id, include_skip=False)
+    return f"{header}\n\n{body}", _build_grade_keyboard(card, shown_ts, undo_id)
 
 
-def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int, include_skip: bool) -> InlineKeyboardMarkup:
-    # Build grading keyboard with optional Undo/Skip, Edit, and Unarchive (for archived cards).
-    row1 = [
+def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int) -> InlineKeyboardMarkup:
+    # Build grading keyboard with Edit/Back on top and Forgot/Remember on bottom.
+    top_row = _build_utility_row(card, undo_id)
+    bottom_row = [
         InlineKeyboardButton("❌ Forgot", callback_data=f"tr:f:{card.id}:{shown_ts}"),
         InlineKeyboardButton("✅ Remember", callback_data=f"tr:r:{card.id}:{shown_ts}"),
     ]
-    row2 = []
-    if undo_id > 0: row2.append(InlineKeyboardButton("↩️ Undo", callback_data=f"tr:un:{undo_id}"))
-    row2.append(InlineKeyboardButton("✏️ Edit", callback_data=f"ed:m:{card.id}"))
-    if include_skip and not card.is_archived:
-        row2.append(InlineKeyboardButton("⏭ Skip", callback_data=f"tr:sk:{card.id}:{undo_id}"))
-    if card.is_archived:
-        row2.append(InlineKeyboardButton("♻️ Unarchive", callback_data=f"ed:un:{card.id}"))
-    return InlineKeyboardMarkup([row1, row2])
+    return InlineKeyboardMarkup([top_row, bottom_row])
 
 
 async def _safe_edit_or_send(update: Update, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None, send_new: bool = False) -> None:
@@ -165,7 +162,7 @@ async def train_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_us
 
 
 async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
-    # Stateless callback router for tr:* training actions (go, new, sh, r, f, sk, un, ar, vw).
+    # Stateless callback router for tr:* training actions (go, new, sh, r, f, un, ar, vw).
     query = update.callback_query
     if not await check_user_access(update, context):
         await query.answer()
@@ -213,19 +210,13 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await show_next_card(update, user, last_card_id=card_id, exclude_card_id=card_id, undo_id=review.id)
         return
 
-    if action == "sk":
-        card_id, undo_id = int(parts[2]), int(parts[3])
-        await query.answer("⏭ Skipped")
-        await show_next_card(update, user, last_card_id=card_id, exclude_card_id=card_id, undo_id=undo_id)
-        return
-
     if action == "un":
         review_id = int(parts[2])
         restored = undo_review(user.user_id, review_id)
         if not restored:
             await query.answer("Nothing to undo.", show_alert=True)
             return
-        await query.answer(f"↩️ Undid #{restored.id}")
+        await query.answer("↩️ Back")
         await show_specific_card(update, user, restored.id, undo_id=0)
         return
 
