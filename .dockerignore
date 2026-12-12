@@ -1,0 +1,41 @@
+# Git
+.git
+.gitignore
+
+# Legacy Android project
+legacy/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv/
+env/
+venv/
+.env
+.env.example
+
+# Backups & Database files
+backups/
+*.sql
+*.sql.gz
+*.db
+
+# Tests
+tests/
+.pytest_cache/
+
+# IDE & Agent configs
+.vscode/
+.claude/
+skills/
+*.swp
+*.swo
+*.md
+
+# Logs & Scripts
+*.log
+*.bat
+*.ps1

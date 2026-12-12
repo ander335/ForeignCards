@@ -1,0 +1,125 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "skills/**"
+      - ".vscode/**"
+      - "*.bat"
+      - "LICENSE"
+      - "legacy/**"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-foreign-cards-bot
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: gen-lang-client-0006062814
+  REGION: europe-central2
+  SERVICE: foreign-cards-bot
+  IMAGE_URI: europe-central2-docker.pkg.dev/gen-lang-client-0006062814/foreign-cards-bot/foreign-cards-bot
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Run unit tests
+        run: pytest
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_URI }}:${{ github.sha }}
+            ${{ env.IMAGE_URI }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy "${{ env.SERVICE }}" \
+            --image "${{ env.IMAGE_URI }}:${{ github.sha }}" \
+            --project "${{ env.PROJECT_ID }}" \
+            --region "${{ env.REGION }}" \
+            --set-secrets="TELEGRAM_BOT_TOKEN=FOREIGN_CARDS_BOT_TOKEN:latest,FOREIGN_CARDS_DB_URL=FOREIGN_CARDS_DB_URL:latest" \
+            --set-env-vars="USE_WEBHOOK=true,TELEGRAM_ADMIN_ID=98336105" \
+            --platform managed \
+            --allow-unauthenticated \
+            --port 8080 \
+            --cpu 1 \
+            --memory 512Mi \
+            --no-cpu-throttling \
+            --min-instances 0 \
+            --max-instances 1
+
+      - name: Route traffic to latest revision and prune old revisions
+        run: |
+          gcloud run services update-traffic "${{ env.SERVICE }}" \
+            --project "${{ env.PROJECT_ID }}" \
+            --region "${{ env.REGION }}" \
+            --to-latest
+
+          revisions=$(gcloud run revisions list \
+            --service "${{ env.SERVICE }}" \
+            --project "${{ env.PROJECT_ID }}" \
+            --region "${{ env.REGION }}" \
+            --format="value(metadata.name)" \
+            --sort-by="~metadata.creationTimestamp")
+
+          count=0
+          for rev in $revisions; do
+            count=$((count + 1))
+            if [ "$count" -gt 1 ]; then
+              echo "Deleting old revision $rev"
+              gcloud run revisions delete "$rev" \
+                --project "${{ env.PROJECT_ID }}" \
+                --region "${{ env.REGION }}" \
+                --quiet
+            else
+              echo "Keeping latest revision $rev"
+            fi
+          done
