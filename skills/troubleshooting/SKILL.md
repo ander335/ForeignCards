@@ -14,7 +14,7 @@ Fetch recent logs and report findings to the user.
 ```bash
 gcloud run services logs read foreign-cards-bot \
   --project gen-lang-client-0006062814 \
-  --region europe-central2 \
+  --region europe-west3 \
   --limit 50
 ```
 

@@ -1,5 +1,6 @@
 # Menu, settings, 1-tap language switchers (/en, /fi, /cs), and /stats handlers.
 
+import asyncio
 from typing import Callable, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
@@ -7,7 +8,7 @@ from telegram.ext import ContextTypes
 
 from bot.train import LANGUAGE_META, format_lang_badge, show_next_card
 from core.logger_config import logger
-from db.db import get_user, get_user_stats, update_user_settings
+from db.db import get_user_stats, update_user_settings
 from db.models import Language, PromptSide, User
 
 HELP_TEXT = (
@@ -57,9 +58,8 @@ def _render_settings(user: User) -> Tuple[str, InlineKeyboardMarkup]:
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Handle /start and /help commands.
-    if not await check_user_access(update, context): return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
+    user = await check_user_access(update, context)
+    if not user: return
     logger.info(f"/start received from user {user.user_id}")
     markup = InlineKeyboardMarkup([[
         InlineKeyboardButton("▶️ Train Now", callback_data="tr:new"),
@@ -70,9 +70,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_us
 
 async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Handle /settings command.
-    if not await check_user_access(update, context): return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
+    user = await check_user_access(update, context)
+    if not user: return
     text, markup = _render_settings(user)
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
@@ -80,46 +79,49 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check
 async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Stateless callback handler for st:* settings toggles.
     query = update.callback_query
-    if not await check_user_access(update, context):
+    user = await check_user_access(update, context)
+    if not user:
         await query.answer()
         return
-    user_id = update.effective_user.id
     parts = query.data.split(":")
     action = parts[1]
 
     if action == "open":
-        user = get_user(user_id)
+        pass
     elif action == "lg":
-        user = update_user_settings(user_id, active_language=Language(parts[2]))
+        user = update_user_settings(user.user_id, active_language=Language(parts[2]))
     elif action == "ps":
-        user = update_user_settings(user_id, prompt_side=PromptSide(parts[2]))
+        user = update_user_settings(user.user_id, prompt_side=PromptSide(parts[2]))
     elif action == "sp":
-        user = update_user_settings(user_id, use_spoiler=(parts[2] == "1"))
+        user = update_user_settings(user.user_id, use_spoiler=(parts[2] == "1"))
     else:
         await query.answer("Unknown setting.", show_alert=True)
         return
 
-    await query.answer()
     text, markup = _render_settings(user)
-    try:
-        await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-    except BadRequest as e:
-        if "Message is not modified" not in str(e): raise
+    async def _edit_settings() -> None:
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as e:
+            if "Message is not modified" not in str(e): raise
+    await asyncio.gather(query.answer(), _edit_settings())
 
 
 async def switch_language_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, language: Language, check_user_access: Callable) -> None:
     # Handle /en, /fi, /cs 1-tap deck switcher commands and immediately show next card.
-    if not await check_user_access(update, context): return
-    user = update_user_settings(update.effective_user.id, active_language=language)
+    user = await check_user_access(update, context)
+    if not user: return
+    if user.active_language != language:
+        user = update_user_settings(user.user_id, active_language=language)
     logger.info(f"User {user.user_id} switched deck to {language.value}")
     await show_next_card(update, user)
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Handle /stats command displaying deck distribution and recent review telemetry.
-    if not await check_user_access(update, context): return
-    user_id = update.effective_user.id
-    stats = get_user_stats(user_id)
+    user = await check_user_access(update, context)
+    if not user: return
+    stats = get_user_stats(user.user_id)
     lines = ["📊 <b>Study Stats</b>\n", "<b>Decks:</b>"]
     for lang in (Language.ENGLISH, Language.FINNISH, Language.CZECH):
         b = stats["by_lang"][lang]

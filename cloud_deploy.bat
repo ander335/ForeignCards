@@ -12,9 +12,9 @@ if "%1"=="-s" set SKIP_BUILD=true
 echo Deploying ForeignCards Bot to Cloud Run Service...
 
 set PROJECT_ID=gen-lang-client-0006062814
-set REGION=europe-central2
+set REGION=europe-west3
 set SERVICE=foreign-cards-bot
-set REPOSITORY=europe-central2-docker.pkg.dev/%PROJECT_ID%/foreign-cards-bot
+set REPOSITORY=europe-west3-docker.pkg.dev/%PROJECT_ID%/foreign-cards-bot
 
 if "%SKIP_BUILD%"=="false" (
     echo Checking Docker service status...

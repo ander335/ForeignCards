@@ -3,6 +3,7 @@
 import os
 import signal
 import sys
+from typing import Optional
 import requests
 
 sys.path[0] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +33,7 @@ from db.db import (
     set_user_approval_requested,
     set_user_authorized,
 )
-from db.models import Language
+from db.models import Language, User
 
 USE_WEBHOOK = os.getenv("USE_WEBHOOK", "false").lower() == "true"
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
@@ -66,46 +67,45 @@ async def _send_admin_approval_request(context: ContextTypes.DEFAULT_TYPE, user,
         logger.error(f"Failed to send approval request: {e}", exc_info=True)
 
 
-async def check_user_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    # DB-backed access control with 120 req/min sliding-window rate limiter and admin approval workflow.
+async def check_user_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[User]:
+    # DB-backed (cached) access control with 120 req/min sliding-window rate limiter; returns authorized User or None.
     user = update.effective_user
-    if not user: return False
+    if not user: return None
     try:
         user_id = InputValidator.validate_user_id(user.id)
     except SecurityException:
         logger.error(f"Invalid user ID from Telegram: {user.id}")
         await _reply_access_notice(update, "Authentication error. Please try again.")
-        return False
+        return None
 
     if not rate_limiter.is_allowed(user_id):
         remaining = rate_limiter.get_remaining_time(user_id)
         logger.warning(f"Rate limit exceeded for user {user.full_name} (ID: {user_id})")
         await _reply_access_notice(update, f"Too many requests. Please wait {remaining}s.")
-        return False
+        return None
 
     if user_id == TELEGRAM_ADMIN_ID:
-        create_user_if_missing(user_id, user.full_name, is_authorized=True, approval_requested=False)
-        return True
+        return create_user_if_missing(user_id, user.full_name, is_authorized=True, approval_requested=False)
 
     db_user = get_user(user_id)
-    if db_user and db_user.is_authorized: return True
+    if db_user and db_user.is_authorized: return db_user
 
     if not db_user:
         if get_user_count() >= MAX_USERS:
             logger.warning(f"Max users limit ({MAX_USERS}) reached, rejecting new user {user_id}")
             await _reply_access_notice(update, "Sorry, the bot has reached its user limit.")
-            return False
+            return None
         logger.warning(f"Unauthorized access attempt from {user.full_name} (ID: {user_id}) - requesting approval")
         create_user_if_missing(user_id, user.full_name, is_authorized=False, approval_requested=True)
         await _send_admin_approval_request(context, user, user_id, is_resend=False)
         await _reply_access_notice(update, "Your access request has been sent to the admin. You'll be notified once approved.")
-        return False
+        return None
 
     if not db_user.approval_requested:
         set_user_approval_requested(user_id, True)
         await _send_admin_approval_request(context, user, user_id, is_resend=True)
     await _reply_access_notice(update, "Your access is pending admin approval. Please wait.")
-    return False
+    return None
 
 
 async def handle_user_auth_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -163,7 +163,7 @@ def get_cloud_run_service_url() -> str:
 
     k_service = os.getenv("K_SERVICE")
     if k_service:
-        url = f"https://{k_service}-638029577033.europe-central2.run.app"
+        url = f"https://{k_service}-638029577033.europe-west3.run.app"
         logger.info(f"Using Cloud Run URL from K_SERVICE: {url}")
         return url
 
@@ -204,7 +204,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, graceful_shutdown_handler)
     init_db()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(_post_init).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).http_version("2").post_init(_post_init).build()
 
     app.add_handler(CommandHandler(["start", "help"], lambda u, c: start_cmd(u, c, check_user_access)))
     app.add_handler(CommandHandler("train", lambda u, c: train_cmd(u, c, check_user_access)))

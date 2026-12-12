@@ -1,6 +1,8 @@
 # Single-message flashcard training loop with stateless callbacks: Show, Next/Remember, Forgot/Don't remember, Back, and Archive.
 
+import asyncio
 import html
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional, Sequence, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -9,17 +11,14 @@ from telegram.ext import ContextTypes
 
 from core.logger_config import logger
 from db.db import (
-    apply_review,
-    get_card,
-    get_card_forget_count,
-    get_deck_review_count,
-    get_study_candidates,
-    get_user,
+    apply_review_and_fetch_next,
+    fetch_next_card,
+    get_card_with_forget_count,
     set_card_archived,
     undo_review,
 )
 from db.models import Card, Language, PromptSide, ReviewRating, User
-from services.scheduler import OLD_DECK_CADENCE, ensure_utc, format_interval, pick_next_card
+from services.scheduler import ensure_utc, format_interval
 
 LANGUAGE_META = {
     Language.ENGLISH: ("🇬🇧", "EN", "English"),
@@ -169,6 +168,15 @@ def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int) -> InlineKeyb
     return InlineKeyboardMarkup([top_row, bottom_row])
 
 
+async def _safe_answer(query, text: Optional[str] = None, show_alert: bool = False) -> None:
+    # Answer a callback query without blocking or failing card rendering if the query expired.
+    if not query: return
+    try:
+        await query.answer(text=text or None, show_alert=show_alert)
+    except BadRequest as e:
+        logger.debug(f"Callback query answer skipped: {e}")
+
+
 async def _safe_edit_or_send(update: Update, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None, send_new: bool = False) -> None:
     # Update existing callback message in place or send a new reply when invoked via command/new-session trigger.
     query = update.callback_query
@@ -183,6 +191,44 @@ async def _safe_edit_or_send(update: Update, text: str, reply_markup: Optional[I
         await update.effective_message.reply_text(text=text, parse_mode="HTML", reply_markup=reply_markup)
 
 
+async def _answer_and_render(
+    update: Update,
+    text: str,
+    *,
+    toast: Optional[str] = None,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    send_new: bool = False,
+) -> None:
+    # Execute Telegram callback toast and message edit/send concurrently to eliminate a sequential API RTT.
+    if update.callback_query and toast is not None:
+        await asyncio.gather(
+            _safe_answer(update.callback_query, toast),
+            _safe_edit_or_send(update, text, reply_markup=reply_markup, send_new=send_new),
+        )
+        return
+    await _safe_edit_or_send(update, text, reply_markup=reply_markup, send_new=send_new)
+
+
+def _render_next_card_payload(
+    card: Optional[Card],
+    reset_count: int,
+    user: User,
+    now: datetime,
+    *,
+    undo_id: int = 0,
+) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    # Render either the empty-deck prompt or the next card front face.
+    if not card:
+        _, _, lang_name = LANGUAGE_META[user.active_language]
+        text = (
+            f"{format_lang_badge(user.active_language)} deck is empty.\n\n"
+            f"Send a message like <code>word. translation</code> to add your first {lang_name} card!"
+        )
+        return text, None
+    shown_ts = int(now.timestamp())
+    return render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
+
+
 async def show_next_card(
     update: Update,
     user: User,
@@ -191,76 +237,76 @@ async def show_next_card(
     exclude_card_id: Optional[int] = None,
     undo_id: int = 0,
     send_new: bool = False,
+    toast: Optional[str] = None,
 ) -> None:
-    # Pick and render the next study card for user.active_language in place or as a new message.
+    # Pick and render the next study card for user.active_language in a single DB query and concurrent Telegram calls.
     now = datetime.now(timezone.utc)
-    candidates = get_study_candidates(user.user_id, user.active_language, limit=30, now=now)
-    prefer_old = (get_deck_review_count(user.user_id, user.active_language) % OLD_DECK_CADENCE) == 0
-    card = pick_next_card(
-        candidates, now=now, last_card_id=last_card_id, exclude_card_id=exclude_card_id, prefer_old=prefer_old
+    card, reset_count = fetch_next_card(
+        user.user_id,
+        user.active_language,
+        last_card_id=last_card_id,
+        exclude_card_id=exclude_card_id,
+        now=now,
+        limit=30,
     )
-    if not card:
-        _, _, lang_name = LANGUAGE_META[user.active_language]
-        text = (
-            f"{format_lang_badge(user.active_language)} deck is empty.\n\n"
-            f"Send a message like <code>word. translation</code> to add your first {lang_name} card!"
-        )
-        await _safe_edit_or_send(update, text, send_new=send_new)
-        return
-    shown_ts = int(now.timestamp())
-    reset_count = get_card_forget_count(card.id)
-    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
-    await _safe_edit_or_send(update, text, reply_markup=markup, send_new=send_new)
+    text, markup = _render_next_card_payload(card, reset_count, user, now, undo_id=undo_id)
+    await _answer_and_render(update, text, toast=toast, reply_markup=markup, send_new=send_new)
 
 
-async def show_specific_card(update: Update, user: User, card_id: int, undo_id: int = 0) -> None:
-    # Render a specific card by ID in the training message view.
-    card = get_card(card_id, user_id=user.user_id)
+async def show_specific_card(
+    update: Update,
+    user: User,
+    card_id: int,
+    undo_id: int = 0,
+    toast: Optional[str] = None,
+) -> None:
+    # Render a specific card by ID in the training message view using a single DB query.
+    card, reset_count = get_card_with_forget_count(card_id, user_id=user.user_id)
     if not card:
-        await _safe_edit_or_send(update, f"Card #{card_id} not found.")
+        await _answer_and_render(update, f"Card #{card_id} not found.", toast=toast)
         return
     shown_ts = int(datetime.now(timezone.utc).timestamp())
-    reset_count = get_card_forget_count(card.id)
     text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
-    await _safe_edit_or_send(update, text, reply_markup=markup)
+    await _answer_and_render(update, text, toast=toast, reply_markup=markup)
 
 
 async def train_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Handle /train command to start a single-message flashcard training session.
-    if not await check_user_access(update, context): return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
+    user = await check_user_access(update, context)
+    if not user: return
     logger.info(f"Starting /train for user {user.user_id} (lang={user.active_language.value})")
     await show_next_card(update, user)
 
 
 async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Stateless callback router for tr:* training actions (go, new, sh, n, r, f, un, ar, vw).
+    t_start = time.perf_counter()
     query = update.callback_query
-    if not await check_user_access(update, context):
-        await query.answer()
+    user = await check_user_access(update, context)
+    if not user:
+        await _safe_answer(query)
         return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
 
     parts = query.data.split(":")
     action = parts[1]
 
     if action in ("go", "new"):
-        await query.answer()
-        await show_next_card(update, user, send_new=(action == "new"))
+        await show_next_card(update, user, send_new=(action == "new"), toast="")
         return
 
     if action == "sh":
         card_id, shown_ts, undo_id = int(parts[2]), int(parts[3]), int(parts[4])
-        card = get_card(card_id, user_id=user.user_id)
+        t_db = time.perf_counter()
+        card, reset_count = get_card_with_forget_count(card_id, user_id=user.user_id)
+        db_ms = (time.perf_counter() - t_db) * 1000
         if not card:
-            await query.answer("Card not found.", show_alert=True)
+            await _safe_answer(query, "Card not found.", show_alert=True)
             return
-        await query.answer()
-        reset_count = get_card_forget_count(card.id)
         text, markup = render_card_back(card, shown_ts=shown_ts, undo_id=undo_id, reset_count=reset_count)
-        await _safe_edit_or_send(update, text, reply_markup=markup)
+        t_tg = time.perf_counter()
+        await _answer_and_render(update, text, toast="", reply_markup=markup)
+        tg_ms = (time.perf_counter() - t_tg) * 1000
+        logger.info(f"Handled tr:sh card #{card_id} (db={db_ms:.1f}ms, tg={tg_ms:.1f}ms, total={(time.perf_counter() - t_start) * 1000:.1f}ms)")
         return
 
     if action in ("n", "r", "f"):
@@ -268,45 +314,63 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
         instant = action == "n"
         rating = ReviewRating.FORGOT if action == "f" else ReviewRating.REMEMBER
         shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+        now = datetime.now(timezone.utc)
+        t_db = time.perf_counter()
         try:
-            updated_card, review = apply_review(user.user_id, card_id, rating, user.prompt_side, shown_at, instant=instant)
+            updated_card, review, next_card, next_forgets = apply_review_and_fetch_next(
+                user.user_id,
+                user.active_language,
+                card_id,
+                rating,
+                user.prompt_side,
+                shown_at,
+                instant=instant,
+                now=now,
+                limit=30,
+            )
         except ValueError as e:
             logger.warning(f"Review failed for card #{card_id}: {e}")
-            await query.answer("Card no longer exists.", show_alert=True)
-            await show_next_card(update, user)
+            await show_next_card(update, user, toast="Card no longer exists.")
             return
+        db_ms = (time.perf_counter() - t_db) * 1000
         if updated_card is None or review is None:
-            await query.answer("Already graded")
+            await _safe_answer(query, "Already graded")
             return
         toast = f"✅ Next in {format_interval(updated_card.interval_days)}" if rating == ReviewRating.REMEMBER else "⚠️ Relearn in 3m"
-        await query.answer(toast)
-        await show_next_card(update, user, last_card_id=card_id, exclude_card_id=card_id, undo_id=review.id)
+        text, markup = _render_next_card_payload(next_card, next_forgets, user, now, undo_id=review.id)
+        t_tg = time.perf_counter()
+        await _answer_and_render(update, text, toast=toast, reply_markup=markup)
+        tg_ms = (time.perf_counter() - t_tg) * 1000
+        next_id = next_card.id if next_card else None
+        logger.info(
+            f"Handled tr:{action} card #{card_id} -> #{next_id} "
+            f"(db={db_ms:.1f}ms, tg={tg_ms:.1f}ms, total={(time.perf_counter() - t_start) * 1000:.1f}ms)"
+        )
         return
 
     if action == "un":
         review_id = int(parts[2])
         restored = undo_review(user.user_id, review_id)
         if not restored:
-            await query.answer("Nothing to undo.", show_alert=True)
+            await _safe_answer(query, "Nothing to undo.", show_alert=True)
             return
-        await query.answer("↩️ Back")
-        await show_specific_card(update, user, restored.id, undo_id=0)
+        await show_specific_card(update, user, restored.id, undo_id=0, toast="↩️ Back")
         return
 
     if action == "ar":
         card_id = int(parts[2])
         archived = set_card_archived(user.user_id, card_id, archived=True)
         if not archived:
-            await query.answer("Card not found.", show_alert=True)
+            await _safe_answer(query, "Card not found.", show_alert=True)
             return
-        await query.answer(f"📦 Archived #{card_id} (hidden from study)")
-        await show_next_card(update, user, last_card_id=card_id, exclude_card_id=card_id)
+        await show_next_card(
+            update, user, last_card_id=card_id, exclude_card_id=card_id, toast=f"📦 Archived #{card_id} (hidden from study)"
+        )
         return
 
     if action == "vw":
         card_id = int(parts[2])
-        await query.answer()
-        await show_specific_card(update, user, card_id)
+        await show_specific_card(update, user, card_id, toast="")
         return
 
-    await query.answer("Unknown action.", show_alert=True)
+    await _safe_answer(query, "Unknown action.", show_alert=True)

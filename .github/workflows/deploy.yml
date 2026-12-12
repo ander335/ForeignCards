@@ -20,9 +20,9 @@ concurrency:
 
 env:
   PROJECT_ID: gen-lang-client-0006062814
-  REGION: europe-central2
+  REGION: europe-west3
   SERVICE: foreign-cards-bot
-  IMAGE_URI: europe-central2-docker.pkg.dev/gen-lang-client-0006062814/foreign-cards-bot/foreign-cards-bot
+  IMAGE_URI: europe-west3-docker.pkg.dev/gen-lang-client-0006062814/foreign-cards-bot/foreign-cards-bot
 
 jobs:
   test:

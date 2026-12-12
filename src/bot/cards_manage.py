@@ -24,7 +24,6 @@ from db.db import (
     find_duplicate_card,
     get_card,
     get_card_forget_count,
-    get_user,
     search_cards,
     set_card_archived,
     update_card_field,
@@ -152,9 +151,8 @@ async def _handle_edit_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Handle plain-text messages: either a ForceReply field edit or '.'-delimited card/batch entry.
-    if not await check_user_access(update, context): return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
+    user = await check_user_access(update, context)
+    if not user: return
 
     reply_to = update.message.reply_to_message
     if reply_to and reply_to.from_user and reply_to.from_user.is_bot and reply_to.text:
@@ -228,11 +226,10 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def handle_card_manage_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Stateless callback handler for cm:* (duplicate add-anyway, cancel, undo batch).
     query = update.callback_query
-    if not await check_user_access(update, context):
+    user = await check_user_access(update, context)
+    if not user:
         await query.answer()
         return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
 
     parts = query.data.split(":")
     action = parts[1]
@@ -291,11 +288,10 @@ async def handle_card_manage_callback(update: Update, context: ContextTypes.DEFA
 async def handle_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Stateless callback handler for ed:* (edit menu, ForceReply field prompt, delete confirm/execute, unarchive).
     query = update.callback_query
-    if not await check_user_access(update, context):
+    user = await check_user_access(update, context)
+    if not user:
         await query.answer()
         return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
 
     parts = query.data.split(":")
     action = parts[1]
@@ -369,8 +365,7 @@ async def handle_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if not restored:
             await query.answer("Card not found.", show_alert=True)
             return
-        await query.answer(f"♻️ Unarchived #{card_id}")
-        await show_specific_card(update, user, card_id)
+        await show_specific_card(update, user, card_id, toast=f"♻️ Unarchived #{card_id}")
         return
 
     await query.answer("Unknown action.", show_alert=True)
@@ -378,9 +373,8 @@ async def handle_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def find_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
     # Handle /find <query> command using case-insensitive ILIKE search across term, translations, and context.
-    if not await check_user_access(update, context): return
-    user = get_user(update.effective_user.id)
-    if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
+    user = await check_user_access(update, context)
+    if not user: return
     query_text = " ".join(context.args).strip() if context.args else ""
     if not query_text:
         await update.message.reply_text("Usage: <code>/find query</code>", parse_mode="HTML")

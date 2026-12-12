@@ -3,19 +3,34 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Tuple, Union
-from sqlalchemy import exists, func, literal, or_, select
+from sqlalchemy import exists, func, literal, or_, select, union
 from sqlalchemy.orm import sessionmaker
 
 from core.logger_config import logger
 from db.db_utils import create_db_engine
 from db.models import Base, Card, CardReview, Language, PromptSide, ReviewRating, User
 from services.card_parser import ParsedCard
-from services.scheduler import ACTIVE_RECENCY_DAYS, compute_review_transition, ensure_utc
+from services.scheduler import (
+    ACTIVE_RECENCY_DAYS,
+    AHEAD_POOL_SIZE,
+    OLD_DECK_CADENCE,
+    compute_review_transition,
+    ensure_utc,
+    pick_next_card,
+)
 
 engine = None
 Session = None
+_user_cache: Dict[int, User] = {}
+_deck_review_count_cache: Dict[Tuple[int, Language], int] = {}
 
 EDITABLE_CARD_FIELDS = {"term", "translations", "context", "transcription", "example"}
+
+
+def clear_caches() -> None:
+    # Clear in-memory user and deck review count caches (e.g. on DB re-init).
+    _user_cache.clear()
+    _deck_review_count_cache.clear()
 
 
 def _validate_translations_list(values: object) -> List[str]:
@@ -31,8 +46,9 @@ def _validate_translations_list(values: object) -> List[str]:
 
 
 def init_db(url: Optional[str] = None) -> None:
-    # Initialize SQLAlchemy engine/session factory and verify schema tables and indexes.
+    # Initialize SQLAlchemy engine/session factory, reset caches, and verify schema tables and indexes.
     global engine, Session
+    clear_caches()
     engine = create_db_engine(url)
     Session = sessionmaker(bind=engine, expire_on_commit=False)
     Base.metadata.create_all(engine)
@@ -63,9 +79,12 @@ def db_session(commit: bool = False):
 # --- User Operations ---
 
 def get_user(user_id: int) -> Optional[User]:
-    # Fetch a user by 64-bit Telegram user ID.
+    # Fetch a user by 64-bit Telegram user ID, served from write-through in-memory cache when warm.
+    if user_id in _user_cache: return _user_cache[user_id]
     with db_session() as session:
-        return session.query(User).filter_by(user_id=user_id).first()
+        user = session.query(User).filter_by(user_id=user_id).first()
+    if user is not None: _user_cache[user_id] = user
+    return user
 
 
 def get_user_count() -> int:
@@ -81,19 +100,21 @@ def create_user_if_missing(
     is_authorized: bool = False,
     approval_requested: bool = False,
 ) -> User:
-    # Return existing user or create a new user record if not found.
+    # Return cached/existing user or create a new user record if not found.
+    if user_id in _user_cache: return _user_cache[user_id]
     with db_session(commit=True) as session:
         user = session.query(User).filter_by(user_id=user_id).first()
-        if user: return user
-        user = User(user_id=user_id, name=name, is_authorized=is_authorized, approval_requested=approval_requested)
-        session.add(user)
-        session.flush()
-        logger.info(f"Created new user {user_id} ({name}), authorized={is_authorized}")
-        return user
+        if user is None:
+            user = User(user_id=user_id, name=name, is_authorized=is_authorized, approval_requested=approval_requested)
+            session.add(user)
+            session.flush()
+            logger.info(f"Created new user {user_id} ({name}), authorized={is_authorized}")
+    _user_cache[user_id] = user
+    return user
 
 
 def _update_user_fields(user_id: int, **fields) -> Optional[User]:
-    # Update specified fields on an existing user record and return it.
+    # Update specified fields on an existing user record, refresh cache, and return it.
     with db_session(commit=True) as session:
         user = session.query(User).filter_by(user_id=user_id).first()
         if not user:
@@ -103,7 +124,8 @@ def _update_user_fields(user_id: int, **fields) -> Optional[User]:
             setattr(user, key, value)
         session.flush()
         logger.info(f"Updated user {user_id} fields: {list(fields.keys())}")
-        return user
+    _user_cache[user_id] = user
+    return user
 
 
 def set_user_authorized(user_id: int, authorized: bool) -> None:
@@ -188,14 +210,19 @@ def add_cards(user_id: int, language: Language, entries: Sequence[ParsedCard], n
 
 
 def delete_cards_by_ids(user_id: int, card_ids: Sequence[int]) -> int:
-    # Delete cards belonging to user_id by IDs and return deleted count.
+    # Delete cards belonging to user_id by IDs, invalidate affected review-count caches, and return deleted count.
     if not card_ids: return 0
+    affected_langs = set()
     with db_session(commit=True) as session:
         cards = session.query(Card).filter(Card.user_id == user_id, Card.id.in_(list(card_ids))).all()
         for card in cards:
+            affected_langs.add(card.language)
             session.delete(card)
-        logger.info(f"Deleted {len(cards)} card(s) for user {user_id}: {list(card_ids)}")
-        return len(cards)
+        deleted_count = len(cards)
+        logger.info(f"Deleted {deleted_count} card(s) for user {user_id}: {list(card_ids)}")
+    for lang in affected_langs:
+        _deck_review_count_cache.pop((user_id, lang), None)
+    return deleted_count
 
 
 def update_card_field(user_id: int, card_id: int, field: str, value: Union[None, str, Sequence[str]]) -> Optional[Card]:
@@ -247,6 +274,26 @@ def search_cards(user_id: int, query_text: str, language: Optional[Language] = N
 
 # --- Training & Review Operations ---
 
+def _forget_count_subquery():
+    # Correlated scalar subquery counting 'forgot' reviews for Card.id.
+    return (
+        select(func.count(CardReview.id))
+        .where(CardReview.card_id == Card.id, CardReview.rating == ReviewRating.FORGOT)
+        .correlate(Card)
+        .scalar_subquery()
+    )
+
+
+def get_card_with_forget_count(card_id: int, user_id: Optional[int] = None) -> Tuple[Optional[Card], int]:
+    # Fetch a single card and its 'forgot' count in one SQL query, optionally enforcing user_id ownership.
+    with db_session() as session:
+        stmt = select(Card, _forget_count_subquery().label("forget_count")).where(Card.id == card_id)
+        if user_id is not None: stmt = stmt.where(Card.user_id == user_id)
+        row = session.execute(stmt).first()
+        if not row: return None, 0
+        return row[0], int(row[1] or 0)
+
+
 def get_card_forget_count(card_id: int) -> int:
     # Count reviews where this card was shown and graded 'forgot' (streak reset or kept at 0).
     with db_session() as session:
@@ -258,16 +305,79 @@ def get_card_forget_count(card_id: int) -> int:
         )
 
 
+def _query_deck_review_count(session, user_id: int, language: Language) -> int:
+    # Query total non-skip review count for a user's language deck within an open session.
+    return int(
+        session.query(func.count(CardReview.id))
+        .join(Card, Card.id == CardReview.card_id)
+        .filter(Card.user_id == user_id, Card.language == language, CardReview.rating != ReviewRating.SKIP)
+        .scalar()
+        or 0
+    )
+
+
 def get_deck_review_count(user_id: int, language: Language) -> int:
-    # Count graded reviews for a user's language deck for stateless 3:1 recent/old cadence.
+    # Return cached non-skip review count for a user's language deck, loading from DB once on cold cache.
+    key = (user_id, language)
+    if key in _deck_review_count_cache: return _deck_review_count_cache[key]
     with db_session() as session:
-        return int(
-            session.query(func.count(CardReview.id))
-            .join(Card, Card.id == CardReview.card_id)
-            .filter(Card.user_id == user_id, Card.language == language, CardReview.rating != ReviewRating.SKIP)
-            .scalar()
-            or 0
-        )
+        count = _query_deck_review_count(session, user_id, language)
+    _deck_review_count_cache[key] = count
+    return count
+
+
+def _fetch_candidates_with_forgets_in_session(
+    session,
+    user_id: int,
+    language: Language,
+    limit: int = 30,
+    now_utc: Optional[datetime] = None,
+) -> List[Tuple[Card, int]]:
+    # Fetch relearning, recent-active, due, and ahead study candidates with forget counts in one SQL query.
+    ts = ensure_utc(now_utc or datetime.now(timezone.utc))
+    recent_cutoff = ts - timedelta(days=ACTIVE_RECENCY_DAYS)
+    staleness = func.coalesce(Card.last_reviewed_at, Card.created_at)
+    base_cond = (Card.user_id == user_id, Card.language == language, Card.is_archived.is_(False))
+    ahead_limit = min(limit, AHEAD_POOL_SIZE + 1)
+
+    relearning_sq = (
+        select(Card.id)
+        .where(*base_cond, Card.due_at <= ts, Card.interval_days == 0.0, Card.last_reviewed_at.is_not(None))
+        .order_by(Card.due_at.asc(), Card.id.asc())
+        .limit(5)
+        .subquery()
+    )
+    recent_sq = (
+        select(Card.id)
+        .where(*base_cond, Card.due_at <= ts, Card.last_reviewed_at.is_not(None), Card.last_reviewed_at >= recent_cutoff, Card.streak <= 1)
+        .order_by(Card.due_at.asc(), Card.id.asc())
+        .limit(limit)
+        .subquery()
+    )
+    due_sq = (
+        select(Card.id)
+        .where(*base_cond, Card.due_at <= ts)
+        .order_by(staleness.asc(), Card.due_at.asc(), Card.id.asc())
+        .limit(limit)
+        .subquery()
+    )
+    ahead_sq = (
+        select(Card.id)
+        .where(*base_cond, Card.due_at > ts)
+        .order_by(Card.due_at.asc(), staleness.asc(), Card.id.asc())
+        .limit(ahead_limit)
+        .subquery()
+    )
+    candidate_ids = union(
+        select(relearning_sq.c.id),
+        select(recent_sq.c.id),
+        select(due_sq.c.id),
+        select(ahead_sq.c.id),
+    ).subquery()
+    rows = session.execute(
+        select(Card, _forget_count_subquery().label("forget_count")).where(Card.id.in_(select(candidate_ids.c.id)))
+    ).all()
+    return [(row[0], int(row[1] or 0)) for row in rows]
 
 
 def get_study_candidates(
@@ -276,53 +386,103 @@ def get_study_candidates(
     limit: int = 30,
     now: Optional[datetime] = None,
 ) -> List[Card]:
-    # Fetch active candidates: expired relearning, recent low-streak due cards, stalest old-deck due cards, and ahead fallback.
-    now_utc = ensure_utc(now or datetime.now(timezone.utc))
-    recent_cutoff = now_utc - timedelta(days=ACTIVE_RECENCY_DAYS)
-    staleness = func.coalesce(Card.last_reviewed_at, Card.created_at)
+    # Fetch active study candidates (relearning, recent low-streak, stalest due, and ahead fallback) in one query.
     with db_session() as session:
-        base = session.query(Card).filter_by(user_id=user_id, language=language, is_archived=False)
-        relearning = (
-            base.filter(Card.due_at <= now_utc, Card.interval_days == 0.0, Card.last_reviewed_at.isnot(None))
-            .order_by(Card.due_at.asc(), Card.id.asc())
-            .limit(5)
-            .all()
-        )
-        recent_active = (
-            base.filter(
-                Card.due_at <= now_utc,
-                Card.last_reviewed_at.isnot(None),
-                Card.last_reviewed_at >= recent_cutoff,
-                Card.streak <= 1,
-            )
-            .order_by(Card.due_at.asc(), Card.id.asc())
-            .limit(limit)
-            .all()
-        )
-        due = (
-            base.filter(Card.due_at <= now_utc)
-            .order_by(staleness.asc(), Card.due_at.asc(), Card.id.asc())
-            .limit(limit)
-            .all()
-        )
-        combined: List[Card] = []
-        seen_ids = set()
-        for card in relearning + recent_active + due:
-            if card.id not in seen_ids:
-                seen_ids.add(card.id)
-                combined.append(card)
-        if len(combined) < limit:
-            ahead = (
-                base.filter(Card.due_at > now_utc)
-                .order_by(Card.due_at.asc(), staleness.asc(), Card.id.asc())
-                .limit(limit - len(combined))
-                .all()
-            )
-            for card in ahead:
-                if card.id not in seen_ids:
-                    seen_ids.add(card.id)
-                    combined.append(card)
-        return combined
+        pairs = _fetch_candidates_with_forgets_in_session(session, user_id, language, limit=limit, now_utc=now)
+        return [card for card, _ in pairs]
+
+
+def _pick_next_from_pairs(
+    pairs: Sequence[Tuple[Card, int]],
+    *,
+    now_utc: datetime,
+    deck_reviews: int,
+    last_card_id: Optional[int] = None,
+    exclude_card_id: Optional[int] = None,
+) -> Tuple[Optional[Card], int]:
+    # Pick the next study card from (card, forget_count) pairs using 3:1 recent/old cadence.
+    if not pairs: return None, 0
+    prefer_old = (deck_reviews % OLD_DECK_CADENCE) == 0
+    candidates = [card for card, _ in pairs]
+    forget_map = {card.id: count for card, count in pairs}
+    picked = pick_next_card(
+        candidates, now=now_utc, last_card_id=last_card_id, exclude_card_id=exclude_card_id, prefer_old=prefer_old
+    )
+    if not picked: return None, 0
+    return picked, forget_map[picked.id]
+
+
+def fetch_next_card(
+    user_id: int,
+    language: Language,
+    *,
+    last_card_id: Optional[int] = None,
+    exclude_card_id: Optional[int] = None,
+    now: Optional[datetime] = None,
+    limit: int = 30,
+) -> Tuple[Optional[Card], int]:
+    # Pick the next study card and its forget count in a single DB session (1 SQL query when review count is cached).
+    now_utc = ensure_utc(now or datetime.now(timezone.utc))
+    key = (user_id, language)
+    queried_count: Optional[int] = None
+    with db_session() as session:
+        pairs = _fetch_candidates_with_forgets_in_session(session, user_id, language, limit=limit, now_utc=now_utc)
+        if not pairs: return None, 0
+        if key in _deck_review_count_cache:
+            deck_reviews = _deck_review_count_cache[key]
+        else:
+            queried_count = _query_deck_review_count(session, user_id, language)
+            deck_reviews = queried_count
+    if queried_count is not None: _deck_review_count_cache[key] = queried_count
+    return _pick_next_from_pairs(
+        pairs, now_utc=now_utc, deck_reviews=deck_reviews, last_card_id=last_card_id, exclude_card_id=exclude_card_id
+    )
+
+
+def _apply_review_in_session(
+    session,
+    user_id: int,
+    card_id: int,
+    rating: ReviewRating,
+    prompt_side: PromptSide,
+    shown_at: datetime,
+    now: Optional[datetime] = None,
+    instant: bool = False,
+) -> Tuple[Optional[Card], Optional[CardReview]]:
+    # Grade a card within an existing DB session, enforcing double-tap guard and logging a CardReview row.
+    card = session.query(Card).filter_by(id=card_id, user_id=user_id).first()
+    if not card: raise ValueError(f"Card #{card_id} not found for user {user_id}")
+    transition = compute_review_transition(card, rating, shown_at, now=now, instant=instant)
+    if transition is None:
+        logger.info(f"Ignored duplicate review tap on card #{card_id} for user {user_id}")
+        return None, None
+    card.streak = transition.new_streak
+    card.interval_days = transition.new_interval_days
+    card.ease_factor = transition.new_ease
+    card.due_at = transition.new_due_at
+    card.last_reviewed_at = transition.reviewed_at
+    review = CardReview(
+        card_id=card.id,
+        rating=transition.rating,
+        prompt_side=prompt_side,
+        duration_ms=transition.duration_ms,
+        elapsed_days=transition.elapsed_days,
+        prev_streak=transition.prev_streak,
+        prev_interval_days=transition.prev_interval_days,
+        new_interval_days=transition.new_interval_days,
+        prev_ease=transition.prev_ease,
+        new_ease=transition.new_ease,
+        reviewed_at=transition.reviewed_at,
+    )
+    session.add(review)
+    session.flush()
+    logger.info(
+        f"Reviewed card #{card.id} ({rating.value}, instant={instant}, side={prompt_side.value}, dur={transition.duration_ms}ms): "
+        f"streak {transition.prev_streak}->{transition.new_streak}, "
+        f"interval {transition.prev_interval_days}->{transition.new_interval_days}d, "
+        f"ease {transition.prev_ease}->{transition.new_ease}"
+    )
+    return card, review
 
 
 def apply_review(
@@ -334,46 +494,62 @@ def apply_review(
     now: Optional[datetime] = None,
     instant: bool = False,
 ) -> Tuple[Optional[Card], Optional[CardReview]]:
-    # Grade a card atomically, enforcing double-tap guard and logging a full CardReview row.
+    # Grade a card atomically, enforcing double-tap guard, updating review-count cache, and logging a CardReview row.
     with db_session(commit=True) as session:
-        card = session.query(Card).filter_by(id=card_id, user_id=user_id).first()
-        if not card: raise ValueError(f"Card #{card_id} not found for user {user_id}")
-        transition = compute_review_transition(card, rating, shown_at, now=now, instant=instant)
-        if transition is None:
-            logger.info(f"Ignored duplicate review tap on card #{card_id} for user {user_id}")
-            return None, None
-        card.streak = transition.new_streak
-        card.interval_days = transition.new_interval_days
-        card.ease_factor = transition.new_ease
-        card.due_at = transition.new_due_at
-        card.last_reviewed_at = transition.reviewed_at
-        review = CardReview(
-            card_id=card.id,
-            rating=transition.rating,
-            prompt_side=prompt_side,
-            duration_ms=transition.duration_ms,
-            elapsed_days=transition.elapsed_days,
-            prev_streak=transition.prev_streak,
-            prev_interval_days=transition.prev_interval_days,
-            new_interval_days=transition.new_interval_days,
-            prev_ease=transition.prev_ease,
-            new_ease=transition.new_ease,
-            reviewed_at=transition.reviewed_at,
+        card, review = _apply_review_in_session(session, user_id, card_id, rating, prompt_side, shown_at, now=now, instant=instant)
+    if card is not None and review is not None and review.rating != ReviewRating.SKIP:
+        key = (user_id, card.language)
+        if key in _deck_review_count_cache: _deck_review_count_cache[key] += 1
+    return card, review
+
+
+def apply_review_and_fetch_next(
+    user_id: int,
+    language: Language,
+    card_id: int,
+    rating: ReviewRating,
+    prompt_side: PromptSide,
+    shown_at: datetime,
+    *,
+    instant: bool = False,
+    now: Optional[datetime] = None,
+    limit: int = 30,
+) -> Tuple[Optional[Card], Optional[CardReview], Optional[Card], int]:
+    # Grade a card and fetch the next study card + forget count in a single DB session and transaction.
+    now_utc = ensure_utc(now or datetime.now(timezone.utc))
+    active_key = (user_id, language)
+    queried_count: Optional[int] = None
+    pairs: List[Tuple[Card, int]] = []
+    deck_reviews = 0
+    with db_session(commit=True) as session:
+        updated_card, review = _apply_review_in_session(
+            session, user_id, card_id, rating, prompt_side, shown_at, now=now_utc, instant=instant
         )
-        session.add(review)
-        session.flush()
-        logger.info(
-            f"Reviewed card #{card.id} ({rating.value}, instant={instant}, side={prompt_side.value}, dur={transition.duration_ms}ms): "
-            f"streak {transition.prev_streak}->{transition.new_streak}, "
-            f"interval {transition.prev_interval_days}->{transition.new_interval_days}d, "
-            f"ease {transition.prev_ease}->{transition.new_ease}"
-        )
-        return card, review
+        if updated_card is None or review is None: return None, None, None, 0
+        card_lang = updated_card.language
+        card_key_was_cached = (user_id, card_lang) in _deck_review_count_cache
+        pairs = _fetch_candidates_with_forgets_in_session(session, user_id, language, limit=limit, now_utc=now_utc)
+        if pairs:
+            if active_key in _deck_review_count_cache:
+                delta = 1 if (language == card_lang and review.rating != ReviewRating.SKIP) else 0
+                deck_reviews = _deck_review_count_cache[active_key] + delta
+            else:
+                # Post-flush DB count already includes the just-inserted review row.
+                queried_count = _query_deck_review_count(session, user_id, language)
+                deck_reviews = queried_count
+    if queried_count is not None: _deck_review_count_cache[active_key] = queried_count
+    if card_key_was_cached and review.rating != ReviewRating.SKIP:
+        _deck_review_count_cache[(user_id, card_lang)] += 1
+    next_card, next_forgets = _pick_next_from_pairs(
+        pairs, now_utc=now_utc, deck_reviews=deck_reviews, last_card_id=card_id, exclude_card_id=card_id
+    )
+    return updated_card, review, next_card, next_forgets
 
 
 def undo_review(user_id: int, review_id: int, now: Optional[datetime] = None) -> Optional[Card]:
-    # Revert a specific CardReview row and restore the card's prior scheduling state.
+    # Revert a specific CardReview row, update review-count cache, and restore the card's prior scheduling state.
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
+    decrement_key: Optional[Tuple[int, Language]] = None
     with db_session(commit=True) as session:
         review = session.query(CardReview).filter_by(id=review_id).first()
         if not review: return None
@@ -393,10 +569,13 @@ def undo_review(user_id: int, review_id: int, now: Optional[datetime] = None) ->
             card.due_at = ensure_utc(prior_review.reviewed_at) + timedelta(days=review.prev_interval_days)
         else:
             card.due_at = now_utc
+        if review.rating != ReviewRating.SKIP: decrement_key = (user_id, card.language)
         session.delete(review)
         session.flush()
         logger.info(f"Undid review #{review_id} on card #{card.id} for user {user_id}")
-        return card
+    if decrement_key is not None and decrement_key in _deck_review_count_cache:
+        _deck_review_count_cache[decrement_key] = max(0, _deck_review_count_cache[decrement_key] - 1)
+    return card
 
 
 # --- Statistics ---
