@@ -69,11 +69,14 @@ def format_translations_inline(
 
 
 def _format_last_reviewed(last_reviewed_at: Optional[datetime], shown_ts: int) -> str:
-    # Format review recency as 'new', 'recently' (<1d), or '<N>d ago'.
+    # Format review recency as 'new' or single-unit '<N><s|m|h|d> ago'.
     if last_reviewed_at is None: return "new"
     shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
-    elapsed_days = int(max(0.0, (shown_at - ensure_utc(last_reviewed_at)).total_seconds()) // 86400)
-    return "recently" if elapsed_days < 1 else f"{elapsed_days}d ago"
+    elapsed_sec = int(max(0.0, (shown_at - ensure_utc(last_reviewed_at)).total_seconds()))
+    if elapsed_sec >= 86400: return f"{elapsed_sec // 86400}d ago"
+    if elapsed_sec >= 3600: return f"{elapsed_sec // 3600}h ago"
+    if elapsed_sec >= 60: return f"{elapsed_sec // 60}m ago"
+    return f"{elapsed_sec}s ago"
 
 
 def _build_header(card: Card, shown_ts: int, reset_count: int = 0) -> str:

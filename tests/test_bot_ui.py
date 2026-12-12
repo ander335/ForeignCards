@@ -6,6 +6,7 @@ import pytest
 from bot.cards_manage import _render_edit_menu
 from bot.menu import _render_settings
 from bot.train import (
+    _format_last_reviewed,
     format_translations_block,
     format_translations_inline,
     render_card_back,
@@ -120,7 +121,7 @@ def test_header_displays_review_age_forget_count_and_omits_card_id():
     assert "Studying ahead" not in text_new
 
     text_recent, _ = render_card_front(_make_card(last_reviewed_at=shown_dt - timedelta(hours=5)), _make_user(), shown_ts=shown_ts, reset_count=1)
-    assert text_recent.splitlines()[0] == "🇨🇿 CS • recently • ↻ 1"
+    assert text_recent.splitlines()[0] == "🇨🇿 CS • 5h ago • ↻ 1"
 
     text_1d, _ = render_card_front(_make_card(last_reviewed_at=shown_dt - timedelta(days=1)), _make_user(), shown_ts=shown_ts, reset_count=0)
     assert text_1d.splitlines()[0] == "🇨🇿 CS • 1d ago • ↻ 0"
@@ -135,6 +136,36 @@ def test_header_displays_review_age_forget_count_and_omits_card_id():
         reset_count=2,
     )
     assert text_arch.splitlines()[0] == "🇨🇿 CS • 3d ago • ↻ 2 • 📦 Archived"
+
+
+@pytest.mark.parametrize(
+    "delta, expected",
+    [
+        (timedelta(seconds=-10), "0s ago"),
+        (timedelta(seconds=0), "0s ago"),
+        (timedelta(seconds=1), "1s ago"),
+        (timedelta(seconds=5), "5s ago"),
+        (timedelta(seconds=59), "59s ago"),
+        (timedelta(seconds=60), "1m ago"),
+        (timedelta(minutes=2, seconds=45), "2m ago"),
+        (timedelta(minutes=59, seconds=59), "59m ago"),
+        (timedelta(hours=1), "1h ago"),
+        (timedelta(hours=4, minutes=30), "4h ago"),
+        (timedelta(hours=16, minutes=59), "16h ago"),
+        (timedelta(hours=23, minutes=59, seconds=59), "23h ago"),
+        (timedelta(days=1), "1d ago"),
+        (timedelta(days=1, hours=23), "1d ago"),
+        (timedelta(days=14, hours=5), "14d ago"),
+    ],
+)
+def test_format_last_reviewed_units_and_boundaries(delta, expected):
+    shown_ts = 1700000000
+    shown_dt = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+    assert _format_last_reviewed(shown_dt - delta, shown_ts) == expected
+    # Naive UTC timestamp produces the same output.
+    naive_dt = (shown_dt - delta).replace(tzinfo=None)
+    assert _format_last_reviewed(naive_dt, shown_ts) == expected
+    assert _format_last_reviewed(None, shown_ts) == "new"
 
 
 def test_front_keyboard_places_edit_back_on_top_and_show_answer_left_on_bottom():
