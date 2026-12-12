@@ -1,7 +1,7 @@
 # Unit tests for dot-delimited flashcard parser.
 
 import pytest
-from services.card_parser import CardParseError, ParsedCard, parse_card_line, parse_card_lines
+from services.card_parser import CardParseError, ParsedCard, has_card_delimiter, parse_card_line, parse_card_lines
 
 
 def test_parse_two_fields_and_trailing_android_dot():
@@ -57,3 +57,17 @@ def test_parse_invalid_lines_raise(bad_input):
 def test_parse_batch_fails_fast_with_line_number():
     with pytest.raises(CardParseError, match="Line 2"):
         parse_card_lines("ok. хорошо\ninvalid_line_without_dot\nstill. ещё")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", False),
+        ("привет", False),
+        (r"do sth\.", False),
+        ("term. translation", True),
+        ("term.", True),
+    ],
+)
+def test_has_card_delimiter(text, expected):
+    assert has_card_delimiter(text) is expected

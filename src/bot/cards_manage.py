@@ -29,6 +29,7 @@ from services.card_parser import (
     MAX_TRANSCRIPTION_LEN,
     MAX_TRANSLATION_LEN,
     CardParseError,
+    has_card_delimiter,
     parse_card_line,
     parse_card_lines,
 )
@@ -53,6 +54,11 @@ def _render_edit_menu(card: Card) -> Tuple[str, InlineKeyboardMarkup]:
         f"<b>Transcription:</b> {transc}\n"
         f"<b>Example:</b> {example}"
     )
+    archive_btn = (
+        InlineKeyboardButton("♻️ Unarchive", callback_data=f"ed:un:{card.id}")
+        if card.is_archived
+        else InlineKeyboardButton("📦 Archive (Hide)", callback_data=f"tr:ar:{card.id}")
+    )
     markup = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("Term", callback_data=f"ed:f:{card.id}:term"),
@@ -63,9 +69,10 @@ def _render_edit_menu(card: Card) -> Tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton("Example", callback_data=f"ed:f:{card.id}:example"),
         ],
         [
+            archive_btn,
             InlineKeyboardButton("🗑 Delete", callback_data=f"ed:dc:{card.id}"),
-            InlineKeyboardButton("⬅️ Back", callback_data=f"tr:vw:{card.id}"),
         ],
+        [InlineKeyboardButton("⬅️ Back", callback_data=f"tr:vw:{card.id}")],
     ])
     return text, markup
 
@@ -131,14 +138,20 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
 
     raw_text = update.message.text or ""
+    if not has_card_delimiter(raw_text):
+        logger.debug(f"Ignoring non-card plain text from user {user.user_id}")
+        return
+
     try:
         parsed_cards = parse_card_lines(raw_text)
     except CardParseError as e:
         logger.info(f"Card parse failed for user {user.user_id}: {e}")
+        dismiss_markup = InlineKeyboardMarkup([[InlineKeyboardButton("✖️ Dismiss", callback_data="cm:dx")]])
         await update.message.reply_text(
             f"❌ {html.escape(str(e))}\n\n"
             "Format: <code>term. translation</code> or <code>term. translation. transcription. example</code>",
             parse_mode="HTML",
+            reply_markup=dismiss_markup,
         )
         return
 
@@ -166,7 +179,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         card = created[0]
         reply = f"✅ Added {flag} {lang_name} card #{card.id}:\n<b>{html.escape(card.term)}</b> — {html.escape(card.translation)}"
         markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("▶️ Train Now", callback_data="tr:go"),
+            InlineKeyboardButton("▶️ Train Now", callback_data="tr:new"),
             InlineKeyboardButton("✏️ Edit", callback_data=f"ed:m:{card.id}"),
             InlineKeyboardButton("↩️ Undo", callback_data=f"cm:ub:{card.id}:{card.id}"),
         ]])
@@ -177,7 +190,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     first_id, last_id = created[0].id, created[-1].id
     reply = f"✅ Added {len(created)} {lang_name} cards (#{first_id}–#{last_id})"
     markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("▶️ Train Now", callback_data="tr:go"),
+        InlineKeyboardButton("▶️ Train Now", callback_data="tr:new"),
         InlineKeyboardButton("↩️ Undo Batch", callback_data=f"cm:ub:{first_id}:{last_id}"),
     ]])
     await update.message.reply_text(reply, parse_mode="HTML", reply_markup=markup)
@@ -200,6 +213,12 @@ async def handle_card_manage_callback(update: Update, context: ContextTypes.DEFA
         await query.edit_message_text("✖️ Cancelled.")
         return
 
+    if action == "dx":
+        await query.answer()
+        if query.message:
+            await _try_delete_message(context, query.message.chat_id, query.message.message_id)
+        return
+
     if action == "da":
         lang = Language(parts[2])
         orig_msg = query.message.reply_to_message if query.message else None
@@ -215,7 +234,7 @@ async def handle_card_manage_callback(update: Update, context: ContextTypes.DEFA
         flag, _, lang_name = LANGUAGE_META[lang]
         await query.answer(f"Added #{card.id}")
         markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("▶️ Train Now", callback_data="tr:go"),
+            InlineKeyboardButton("▶️ Train Now", callback_data="tr:new"),
             InlineKeyboardButton("✏️ Edit", callback_data=f"ed:m:{card.id}"),
             InlineKeyboardButton("↩️ Undo", callback_data=f"cm:ub:{card.id}:{card.id}"),
         ]])

@@ -49,7 +49,7 @@ def _render_settings(user: User) -> Tuple[str, InlineKeyboardMarkup]:
         lang_row,
         [InlineKeyboardButton(f"🔄 Flip Prompt ({side_label})", callback_data=f"st:ps:{next_side.value}")],
         [InlineKeyboardButton(f"👁 Mode: {reveal_label}", callback_data=f"st:sp:{next_spoiler}")],
-        [InlineKeyboardButton("▶️ Train Now", callback_data="tr:go")],
+        [InlineKeyboardButton("▶️ Train Now", callback_data="tr:new")],
     ])
     return text, markup
 
@@ -61,7 +61,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_us
     if not user: raise ValueError(f"Authorized user {update.effective_user.id} missing in database")
     logger.info(f"/start received from user {user.user_id}")
     markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("▶️ Train Now", callback_data="tr:go"),
+        InlineKeyboardButton("▶️ Train Now", callback_data="tr:new"),
         InlineKeyboardButton("⚙️ Settings", callback_data="st:open"),
     ]])
     await update.message.reply_text(HELP_TEXT, parse_mode="HTML", reply_markup=markup)
@@ -135,5 +135,5 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_us
         f"• Last 7d: <b>{stats['reviews_7d']}</b> (retention: <b>{ret_str}</b>, avg speed: <b>{spd_str}</b>)",
         f"• All-time logged: <b>{stats['total_reviews']}</b>",
     ])
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Train Now", callback_data="tr:go")]])
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Train Now", callback_data="tr:new")]])
     await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)

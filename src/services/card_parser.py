@@ -25,6 +25,11 @@ class ParsedCard:
     example: Optional[str] = None
 
 
+def has_card_delimiter(text: str) -> bool:
+    # Return True when text contains at least one unescaped '.' card field delimiter.
+    return bool(text and _SPLIT_RE.search(text))
+
+
 def _clean_field(raw: str, max_length: int) -> Optional[str]:
     # Unescape literal dots, sanitize text, and convert empty strings to None.
     unescaped = raw.replace(r"\.", ".")

@@ -18,7 +18,7 @@ from db.db import (
     undo_review,
 )
 from db.models import Card, Language, PromptSide, ReviewRating, User
-from services.scheduler import format_interval, pick_next_card, preview_remember_interval
+from services.scheduler import format_interval, pick_next_card
 
 LANGUAGE_META = {
     Language.ENGLISH: ("🇬🇧", "EN", "English"),
@@ -75,7 +75,7 @@ def _render_spoiler_card(card: Card, user: User, due_count: int, is_ahead: bool,
 
 
 def render_card_back(card: Card, due_count: int, is_ahead: bool, shown_ts: int, undo_id: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
-    # Render full revealed flashcard with next interval preview and grading actions.
+    # Render full revealed flashcard with grading actions.
     header = _build_header(card, due_count, is_ahead)
     term_line = f"<b>{html.escape(card.term)}</b>"
     if card.transcription: term_line += f" <code>[{html.escape(card.transcription)}]</code>"
@@ -85,11 +85,10 @@ def render_card_back(card: Card, due_count: int, is_ahead: bool, shown_ts: int, 
 
 
 def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int, include_skip: bool) -> InlineKeyboardMarkup:
-    # Build grading keyboard with interval preview, optional Undo/Skip, Edit, and Archive/Unarchive.
-    next_days = preview_remember_interval(card)
+    # Build grading keyboard with optional Undo/Skip, Edit, and Unarchive (for archived cards).
     row1 = [
         InlineKeyboardButton("❌ Forgot", callback_data=f"tr:f:{card.id}:{shown_ts}"),
-        InlineKeyboardButton(f"✅ Remember ({format_interval(next_days)})", callback_data=f"tr:r:{card.id}:{shown_ts}"),
+        InlineKeyboardButton("✅ Remember", callback_data=f"tr:r:{card.id}:{shown_ts}"),
     ]
     row2 = []
     if undo_id > 0: row2.append(InlineKeyboardButton("↩️ Undo", callback_data=f"tr:un:{undo_id}"))
@@ -98,15 +97,13 @@ def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int, include_skip:
         row2.append(InlineKeyboardButton("⏭ Skip", callback_data=f"tr:sk:{card.id}:{undo_id}"))
     if card.is_archived:
         row2.append(InlineKeyboardButton("♻️ Unarchive", callback_data=f"ed:un:{card.id}"))
-    else:
-        row2.append(InlineKeyboardButton("📦 Archive", callback_data=f"tr:ar:{card.id}"))
     return InlineKeyboardMarkup([row1, row2])
 
 
-async def _safe_edit_or_send(update: Update, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> None:
-    # Update existing callback message in place or send a new reply when invoked via command.
+async def _safe_edit_or_send(update: Update, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None, send_new: bool = False) -> None:
+    # Update existing callback message in place or send a new reply when invoked via command/new-session trigger.
     query = update.callback_query
-    if query and query.message:
+    if not send_new and query and query.message:
         try:
             await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=reply_markup)
             return
@@ -124,8 +121,9 @@ async def show_next_card(
     last_card_id: Optional[int] = None,
     exclude_card_id: Optional[int] = None,
     undo_id: int = 0,
+    send_new: bool = False,
 ) -> None:
-    # Pick and render the next study card for user.active_language in place.
+    # Pick and render the next study card for user.active_language in place or as a new message.
     now = datetime.now(timezone.utc)
     candidates = get_study_candidates(user.user_id, user.active_language, limit=20)
     card, is_ahead = pick_next_card(candidates, now=now, last_card_id=last_card_id, exclude_card_id=exclude_card_id)
@@ -135,12 +133,12 @@ async def show_next_card(
             f"{format_lang_badge(user.active_language)} deck is empty.\n\n"
             f"Send a message like <code>word. translation</code> to add your first {lang_name} card!"
         )
-        await _safe_edit_or_send(update, text)
+        await _safe_edit_or_send(update, text, send_new=send_new)
         return
     due_count = count_due_cards(user.user_id, user.active_language, now=now)
     shown_ts = int(now.timestamp())
     text, markup = render_card_front(card, user, due_count, is_ahead, shown_ts, undo_id=undo_id)
-    await _safe_edit_or_send(update, text, reply_markup=markup)
+    await _safe_edit_or_send(update, text, reply_markup=markup, send_new=send_new)
 
 
 async def show_specific_card(update: Update, user: User, card_id: int, undo_id: int = 0) -> None:
@@ -167,7 +165,7 @@ async def train_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, check_us
 
 
 async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, check_user_access: Callable) -> None:
-    # Stateless callback router for tr:* training actions (go, sh, r, f, sk, un, ar, vw).
+    # Stateless callback router for tr:* training actions (go, new, sh, r, f, sk, un, ar, vw).
     query = update.callback_query
     if not await check_user_access(update, context):
         await query.answer()
@@ -178,9 +176,9 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
     parts = query.data.split(":")
     action = parts[1]
 
-    if action == "go":
+    if action in ("go", "new"):
         await query.answer()
-        await show_next_card(update, user)
+        await show_next_card(update, user, send_new=(action == "new"))
         return
 
     if action == "sh":
@@ -237,7 +235,7 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if not archived:
             await query.answer("Card not found.", show_alert=True)
             return
-        await query.answer(f"📦 Archived #{card_id}")
+        await query.answer(f"📦 Archived #{card_id} (hidden from study)")
         await show_next_card(update, user, last_card_id=card_id, exclude_card_id=card_id)
         return
 
