@@ -28,7 +28,8 @@ def mask_db_url(url: str) -> str:
 
 def get_database_url(env_var: str = "FOREIGN_CARDS_DB_URL") -> str:
     # Resolve database connection string from environment variables or .env file.
-    url = os.environ.get(env_var)
+    raw = os.environ.get(env_var)
+    url = raw.strip() if raw else ""
     if not url:
         logger.error(f"Environment variable '{env_var}' is not set.")
         raise ValueError(f"Environment variable '{env_var}' is not set.")
