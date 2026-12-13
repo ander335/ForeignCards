@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Tuple, Union
-from sqlalchemy import exists, func, literal, or_, select, union
+from sqlalchemy import and_, case, exists, func, literal, or_, select, union
 from sqlalchemy.orm import sessionmaker
 
 from core.logger_config import logger
@@ -12,6 +12,7 @@ from db.models import Base, Card, CardReview, Language, PromptSide, ReviewRating
 from services.card_parser import ParsedCard
 from services.scheduler import (
     ACTIVE_RECENCY_DAYS,
+    AHEAD_COOLDOWN_MINUTES,
     AHEAD_POOL_SIZE,
     OLD_DECK_CADENCE,
     compute_review_transition,
@@ -337,7 +338,9 @@ def _fetch_candidates_with_forgets_in_session(
     # Fetch relearning, recent-active, due, and ahead study candidates with forget counts in one SQL query.
     ts = ensure_utc(now_utc or datetime.now(timezone.utc))
     recent_cutoff = ts - timedelta(days=ACTIVE_RECENCY_DAYS)
+    cooldown_cutoff = ts - timedelta(minutes=AHEAD_COOLDOWN_MINUTES)
     staleness = func.coalesce(Card.last_reviewed_at, Card.created_at)
+    is_relearning = case((and_(Card.interval_days == 0.0, Card.last_reviewed_at.is_not(None)), 1), else_=0)
     base_cond = (Card.user_id == user_id, Card.language == language, Card.is_archived.is_(False))
     ahead_limit = min(limit, AHEAD_POOL_SIZE + 1)
 
@@ -364,9 +367,21 @@ def _fetch_candidates_with_forgets_in_session(
     )
     ahead_sq = (
         select(Card.id)
-        .where(*base_cond, Card.due_at > ts)
+        .where(
+            *base_cond,
+            Card.due_at > ts,
+            or_(Card.interval_days > 0.0, Card.last_reviewed_at.is_(None)),
+            or_(Card.last_reviewed_at.is_(None), Card.last_reviewed_at <= cooldown_cutoff),
+        )
         .order_by(Card.due_at.asc(), staleness.asc(), Card.id.asc())
         .limit(ahead_limit)
+        .subquery()
+    )
+    ahead_fallback_sq = (
+        select(Card.id)
+        .where(*base_cond, Card.due_at > ts)
+        .order_by(is_relearning.asc(), staleness.asc(), Card.due_at.asc(), Card.id.asc())
+        .limit(5)
         .subquery()
     )
     candidate_ids = union(
@@ -374,6 +389,7 @@ def _fetch_candidates_with_forgets_in_session(
         select(recent_sq.c.id),
         select(due_sq.c.id),
         select(ahead_sq.c.id),
+        select(ahead_fallback_sq.c.id),
     ).subquery()
     rows = session.execute(
         select(Card, _forget_count_subquery().label("forget_count")).where(Card.id.in_(select(candidate_ids.c.id)))

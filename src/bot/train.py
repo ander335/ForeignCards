@@ -19,7 +19,7 @@ from db.db import (
     undo_review,
 )
 from db.models import Card, Language, PromptSide, ReviewRating, User
-from services.scheduler import ensure_utc, format_interval
+from services.scheduler import compute_shown_ms, ensure_utc, format_interval, shown_ms_to_datetime
 
 LANGUAGE_META = {
     Language.ENGLISH: ("🇬🇧", "EN", "English"),
@@ -69,10 +69,10 @@ def format_translations_inline(
     return f"{joined} ({context})" if context else joined
 
 
-def _format_last_reviewed(last_reviewed_at: Optional[datetime], shown_ts: int) -> str:
+def _format_last_reviewed(last_reviewed_at: Optional[datetime], shown_ms: int) -> str:
     # Format review recency as 'new' or single-unit '<N><s|m|h|d> ago'.
     if last_reviewed_at is None: return "new"
-    shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+    shown_at = shown_ms_to_datetime(shown_ms)
     elapsed_sec = int(max(0.0, (shown_at - ensure_utc(last_reviewed_at)).total_seconds()))
     if elapsed_sec >= 86400: return f"{elapsed_sec // 86400}d ago"
     if elapsed_sec >= 3600: return f"{elapsed_sec // 3600}h ago"
@@ -80,11 +80,11 @@ def _format_last_reviewed(last_reviewed_at: Optional[datetime], shown_ts: int) -
     return f"{elapsed_sec}s ago"
 
 
-def _build_header(card: Card, shown_ts: int, reset_count: int = 0) -> str:
+def _build_header(card: Card, shown_ms: int, reset_count: int = 0) -> str:
     # Build compact card header with language, review recency, fail/0-streak count, and optional archived tag.
     parts = [
         format_lang_badge(card.language),
-        _format_last_reviewed(card.last_reviewed_at, shown_ts),
+        _format_last_reviewed(card.last_reviewed_at, shown_ms),
         f"↻ {reset_count}",
     ]
     if card.is_archived: parts.append("📦 Archived")
@@ -102,13 +102,13 @@ def _build_utility_row(card: Card, undo_id: int) -> list[InlineKeyboardButton]:
 def render_card_front(
     card: Card,
     user: User,
-    shown_ts: int,
+    shown_ms: int,
     undo_id: int = 0,
     reset_count: int = 0,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     # Render front face (2-tap Show Answer / instant Next, or 1-tap <tg-spoiler> reveal when user.use_spoiler is enabled).
-    if user.use_spoiler: return _render_spoiler_card(card, user, shown_ts, undo_id, reset_count)
-    header = _build_header(card, shown_ts, reset_count)
+    if user.use_spoiler: return _render_spoiler_card(card, user, shown_ms, undo_id, reset_count)
+    header = _build_header(card, shown_ms, reset_count)
     prompt_body = (
         f"<b>{html.escape(card.term)}</b>"
         if user.prompt_side == PromptSide.TERM
@@ -116,20 +116,20 @@ def render_card_front(
     )
     text = f"{header}\n\n{prompt_body}"
     top_row = _build_utility_row(card, undo_id)
-    bottom_row = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ts}:{undo_id}")]
-    if not card.is_archived: bottom_row.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:n:{card.id}:{shown_ts}"))
+    bottom_row = [InlineKeyboardButton("👀 Show Answer", callback_data=f"tr:sh:{card.id}:{shown_ms}:{undo_id}")]
+    if not card.is_archived: bottom_row.append(InlineKeyboardButton("✅ Next", callback_data=f"tr:n:{card.id}:{shown_ms}"))
     return text, InlineKeyboardMarkup([top_row, bottom_row])
 
 
 def _render_spoiler_card(
     card: Card,
     user: User,
-    shown_ts: int,
+    shown_ms: int,
     undo_id: int = 0,
     reset_count: int = 0,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     # Render 1-tap <tg-spoiler> card showing prompt and hidden answer with grading buttons immediately.
-    header = _build_header(card, shown_ts, reset_count)
+    header = _build_header(card, shown_ms, reset_count)
     term_esc = html.escape(card.term)
     example_part = f"\n<blockquote><tg-spoiler>{html.escape(card.example)}</tg-spoiler></blockquote>" if card.example else ""
     if user.prompt_side == PromptSide.TERM:
@@ -140,34 +140,34 @@ def _render_spoiler_card(
         prompt_block = format_translations_block(card.translations, card.context, bold=True)
         term_reveal = f"{term_esc} [{html.escape(card.transcription)}]" if card.transcription else term_esc
         text = f"{header}\n\n{prompt_block}\n\n<tg-spoiler>{term_reveal}</tg-spoiler>{example_part}"
-    return text, _build_grade_keyboard(card, shown_ts, undo_id)
+    return text, _build_grade_keyboard(card, shown_ms, undo_id)
 
 
-def render_card_back(card: Card, shown_ts: int, undo_id: int = 0, reset_count: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+def render_card_back(card: Card, shown_ms: int, undo_id: int = 0, reset_count: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
     # Render full revealed flashcard with grading actions.
-    header = _build_header(card, shown_ts, reset_count)
+    header = _build_header(card, shown_ms, reset_count)
     term_line = f"<b>{html.escape(card.term)}</b>"
     if card.transcription: term_line += f" <code>[{html.escape(card.transcription)}]</code>"
     body = f"{term_line}\n{format_translations_block(card.translations, card.context)}"
     if card.example: body += f"\n\n<blockquote>{html.escape(card.example)}</blockquote>"
-    return f"{header}\n\n{body}", _build_grade_keyboard(card, shown_ts, undo_id)
+    return f"{header}\n\n{body}", _build_grade_keyboard(card, shown_ms, undo_id)
 
 
-def _negative_grade_label(card: Card, shown_ts: int) -> str:
+def _negative_grade_label(card: Card, shown_ms: int) -> str:
     # Label negative button 'Don't remember' when card was already reviewed within the last 24 hours.
     if card.last_reviewed_at is not None:
-        shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+        shown_at = shown_ms_to_datetime(shown_ms)
         if (shown_at - ensure_utc(card.last_reviewed_at)) < timedelta(days=1):
             return "⚠️ Don't remember"
     return "⚠️ Forgot"
 
 
-def _build_grade_keyboard(card: Card, shown_ts: int, undo_id: int) -> InlineKeyboardMarkup:
+def _build_grade_keyboard(card: Card, shown_ms: int, undo_id: int) -> InlineKeyboardMarkup:
     # Build grading keyboard with Edit/Back on top and Forgot (or Don't remember)/Remember on bottom.
     top_row = _build_utility_row(card, undo_id)
     bottom_row = [
-        InlineKeyboardButton(_negative_grade_label(card, shown_ts), callback_data=f"tr:f:{card.id}:{shown_ts}"),
-        InlineKeyboardButton("✅ Remember", callback_data=f"tr:r:{card.id}:{shown_ts}"),
+        InlineKeyboardButton(_negative_grade_label(card, shown_ms), callback_data=f"tr:f:{card.id}:{shown_ms}"),
+        InlineKeyboardButton("✅ Remember", callback_data=f"tr:r:{card.id}:{shown_ms}"),
     ]
     return InlineKeyboardMarkup([top_row, bottom_row])
 
@@ -229,8 +229,8 @@ def _render_next_card_payload(
             f"Send a message like <code>word. translation</code> to add your first {lang_name} card!"
         )
         return text, None
-    shown_ts = int(now.timestamp())
-    return render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
+    shown_ms = compute_shown_ms(now, card)
+    return render_card_front(card, user, shown_ms, undo_id=undo_id, reset_count=reset_count)
 
 
 async def show_next_card(
@@ -269,8 +269,8 @@ async def show_specific_card(
     if not card:
         await _answer_and_render(update, f"Card #{card_id} not found.", toast=toast)
         return
-    shown_ts = int(datetime.now(timezone.utc).timestamp())
-    text, markup = render_card_front(card, user, shown_ts, undo_id=undo_id, reset_count=reset_count)
+    shown_ms = compute_shown_ms(datetime.now(timezone.utc), card)
+    text, markup = render_card_front(card, user, shown_ms, undo_id=undo_id, reset_count=reset_count)
     await _answer_and_render(update, text, toast=toast, reply_markup=markup)
 
 
@@ -299,14 +299,14 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if action == "sh":
-        card_id, shown_ts, undo_id = int(parts[2]), int(parts[3]), int(parts[4])
+        card_id, shown_ms, undo_id = int(parts[2]), int(parts[3]), int(parts[4])
         t_db = time.perf_counter()
         card, reset_count = get_card_with_forget_count(card_id, user_id=user.user_id)
         db_ms = (time.perf_counter() - t_db) * 1000
         if not card:
             await _safe_answer(query, "Card not found.", show_alert=True)
             return
-        text, markup = render_card_back(card, shown_ts=shown_ts, undo_id=undo_id, reset_count=reset_count)
+        text, markup = render_card_back(card, shown_ms=shown_ms, undo_id=undo_id, reset_count=reset_count)
         t_tg = time.perf_counter()
         await _answer_and_render(update, text, toast="", reply_markup=markup)
         tg_ms = (time.perf_counter() - t_tg) * 1000
@@ -314,10 +314,10 @@ async def handle_train_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if action in ("n", "r", "f"):
-        card_id, shown_ts = int(parts[2]), int(parts[3])
+        card_id, shown_ms = int(parts[2]), int(parts[3])
         instant = action == "n"
         rating = ReviewRating.FORGOT if action == "f" else ReviewRating.REMEMBER
-        shown_at = datetime.fromtimestamp(shown_ts, tz=timezone.utc)
+        shown_at = shown_ms_to_datetime(shown_ms)
         now = datetime.now(timezone.utc)
         t_db = time.perf_counter()
         try:

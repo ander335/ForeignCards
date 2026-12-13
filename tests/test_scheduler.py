@@ -8,14 +8,17 @@ from db import db as db_module
 from db.models import Card, Language, PromptSide, ReviewRating
 from services.card_parser import ParsedCard
 from services.scheduler import (
+    AHEAD_COOLDOWN_MINUTES,
     BASE_REMEMBER_INTERVAL_DAYS,
     MAX_INTERVAL_DAYS,
     MIN_EASE_FACTOR,
     MAX_EASE_FACTOR,
     compute_review_transition,
+    compute_shown_ms,
     format_interval,
     pick_next_card,
     preview_remember_interval,
+    shown_ms_to_datetime,
 )
 
 
@@ -264,3 +267,135 @@ def test_db_forget_count_instant_next_and_staleness_candidates():
     assert {c.id for c in candidates} == {c1.id, c2.id}
     assert pick_next_card(candidates, now=later, prefer_old=False).id == c1.id
     assert pick_next_card(candidates, now=later, prefer_old=True).id == c2.id
+
+
+def test_anti_cramming_minimum_bump_prevents_rounding_stagnation():
+    t0 = datetime(2026, 12, 13, 5, 54, 10, tzinfo=timezone.utc)
+    # Exact production regression (#3615): interval=1.5, ease=1.9, elapsed=3m must not stagnate at 1.5 -> 1.5.
+    card = _make_card(3615, streak=1, interval_days=1.5, ease_factor=1.9, last_reviewed_at=t0 - timedelta(minutes=3))
+    tr = compute_review_transition(card, ReviewRating.REMEMBER, t0 - timedelta(seconds=2), now=t0, instant=True)
+    assert tr is not None
+    assert tr.new_streak == 1
+    assert tr.new_ease == 1.9
+    assert tr.new_interval_days == 1.6
+
+    # Minimum ease (1.3) reviewed 1h later still advances instead of rounding down to 0 growth.
+    low_ease = _make_card(3616, streak=1, interval_days=1.5, ease_factor=MIN_EASE_FACTOR, last_reviewed_at=t0 - timedelta(hours=1))
+    tr_low = compute_review_transition(low_ease, ReviewRating.REMEMBER, t0 - timedelta(seconds=2), now=t0)
+    assert tr_low is not None and tr_low.new_interval_days == 1.6
+
+    # Clamped at MAX_INTERVAL_DAYS when already near cap.
+    near_cap = _make_card(3617, streak=5, interval_days=364.95, ease_factor=2.5, last_reviewed_at=t0 - timedelta(hours=1))
+    tr_cap = compute_review_transition(near_cap, ReviewRating.REMEMBER, t0 - timedelta(seconds=2), now=t0)
+    assert tr_cap is not None and tr_cap.new_interval_days == MAX_INTERVAL_DAYS
+
+
+def test_compute_shown_ms_prevents_subsecond_and_single_card_deadlock():
+    # Exact production regression (2026-12-13 05:55:04): two taps within the same wall-clock second.
+    last_rev = datetime(2026, 12, 13, 5, 55, 4, 3560, tzinfo=timezone.utc)
+    rerender_now = datetime(2026, 12, 13, 5, 55, 4, 693796, tzinfo=timezone.utc)
+    card = _make_card(3615, streak=1, interval_days=1.5, ease_factor=1.9, last_reviewed_at=last_rev)
+
+    shown_ms = compute_shown_ms(rerender_now, card)
+    shown_at = shown_ms_to_datetime(shown_ms)
+    assert shown_at > last_rev
+    tr = compute_review_transition(card, ReviewRating.REMEMBER, shown_at, now=rerender_now + timedelta(seconds=1), instant=True)
+    assert tr is not None
+
+    # 1-card deck / exact same microsecond (including .999ms boundary): bumped by +1ms so grading succeeds once.
+    edge_ts = datetime(2026, 12, 13, 5, 55, 4, 3999, tzinfo=timezone.utc)
+    solo = _make_card(1, streak=1, interval_days=3.0, ease_factor=2.5, last_reviewed_at=edge_ts)
+    solo_shown_ms = compute_shown_ms(edge_ts, solo)
+    solo_shown_at = shown_ms_to_datetime(solo_shown_ms)
+    assert solo_shown_at > edge_ts
+    tr1 = compute_review_transition(solo, ReviewRating.REMEMBER, solo_shown_at, now=edge_ts + timedelta(milliseconds=500))
+    assert tr1 is not None
+
+    # Re-submitting the same shown_ms after the card was graded is still rejected as a duplicate tap.
+    solo.last_reviewed_at = tr1.reviewed_at
+    assert compute_review_transition(solo, ReviewRating.REMEMBER, solo_shown_at, now=edge_ts + timedelta(seconds=2)) is None
+
+
+def test_ahead_mode_skips_unexpired_relearning_until_delay_elapses():
+    now = datetime(2026, 12, 13, 5, 54, 0, tzinfo=timezone.utc)
+    relearn = _make_card(
+        4073, streak=0, interval_days=0.0, due_at=now + timedelta(minutes=2, seconds=50), last_reviewed_at=now - timedelta(seconds=10)
+    )
+    upcoming = _make_card(
+        3491, streak=1, interval_days=1.6, due_at=now + timedelta(days=1.6), last_reviewed_at=now - timedelta(hours=2)
+    )
+
+    # While relearning card has not reached due_at, ahead mode skips it and picks normal upcoming card.
+    assert pick_next_card([relearn, upcoming], now=now).id == 3491
+
+    # Once 3 minutes elapse, relearn card becomes due and immediately preempts.
+    assert pick_next_card([relearn, upcoming], now=now + timedelta(minutes=3)).id == 4073
+
+    # If ONLY unexpired relearning cards exist, fall back cleanly instead of returning None.
+    assert pick_next_card([relearn], now=now).id == 4073
+
+
+def test_ahead_mode_cooldown_and_small_deck_round_robin():
+    now = datetime(2026, 12, 13, 5, 54, 15, tzinfo=timezone.utc)
+    # Exact #3615/#3399/#3491 scenario: #3615 & #3399 reviewed 1m ago (inside cooldown), #3491 reviewed 2h ago (cooled down).
+    c3615 = _make_card(3615, streak=1, interval_days=1.5, due_at=now + timedelta(days=1.5), last_reviewed_at=now - timedelta(minutes=1))
+    c3399 = _make_card(3399, streak=1, interval_days=1.5, due_at=now + timedelta(days=1.5), last_reviewed_at=now - timedelta(seconds=30))
+    c3491 = _make_card(3491, streak=1, interval_days=1.6, due_at=now + timedelta(days=1.6), last_reviewed_at=now - timedelta(hours=2))
+    assert pick_next_card([c3615, c3399, c3491], now=now, last_card_id=3399, exclude_card_id=3399).id == 3491
+
+    # Small 3-card deck where ALL cards are inside the cooldown window cycles strictly round-robin by oldest last_reviewed_at.
+    c_a = _make_card(10, streak=1, interval_days=1.5, due_at=now + timedelta(days=1.5), last_reviewed_at=now - timedelta(seconds=30))
+    c_b = _make_card(20, streak=1, interval_days=1.6, due_at=now + timedelta(days=1.6), last_reviewed_at=now - timedelta(seconds=20))
+    c_c = _make_card(30, streak=1, interval_days=1.7, due_at=now + timedelta(days=1.7), last_reviewed_at=now - timedelta(seconds=10))
+    # Last reviewed was C -> oldest remaining is A; after A -> B; after B -> C.
+    assert pick_next_card([c_a, c_b, c_c], now=now, last_card_id=30, exclude_card_id=30).id == 10
+    c_a.last_reviewed_at = now
+    assert pick_next_card([c_a, c_b, c_c], now=now + timedelta(seconds=2), last_card_id=10, exclude_card_id=10).id == 20
+    c_b.last_reviewed_at = now + timedelta(seconds=2)
+    assert pick_next_card([c_a, c_b, c_c], now=now + timedelta(seconds=4), last_card_id=20, exclude_card_id=20).id == 30
+
+
+def test_db_ahead_query_surfaces_cooled_down_cards_beyond_top_11_and_respects_relearn():
+    db_module.init_db("sqlite:///:memory:")
+    t0 = datetime(2026, 12, 13, 4, 0, tzinfo=timezone.utc)
+    user = db_module.create_user_if_missing(98336105, "Tester", is_authorized=True)
+    entries = [ParsedCard(term=f"w{i}", translations=(f"t{i}",)) for i in range(15)]
+    cards = db_module.add_cards(user.user_id, Language.CZECH, entries, now=t0)
+
+    now = t0 + timedelta(hours=2)
+    # Mark first 12 cards as reviewed 5m ago (inside cooldown) with earliest due_at (+1.5d),
+    # and last 3 cards as reviewed 2h ago (outside cooldown) with slightly later due_at (+2.0d).
+    with db_module.db_session(commit=True) as s:
+        for idx, c in enumerate(cards):
+            row = s.query(Card).filter_by(id=c.id).first()
+            row.streak = 1
+            if idx < 12:
+                row.interval_days = 1.5
+                row.last_reviewed_at = now - timedelta(minutes=5)
+                row.due_at = now + timedelta(days=1.5, minutes=idx)
+            else:
+                row.interval_days = 2.0
+                row.last_reviewed_at = now - timedelta(minutes=AHEAD_COOLDOWN_MINUTES + 10)
+                row.due_at = now + timedelta(days=2.0, minutes=idx)
+
+    picked, _ = db_module.fetch_next_card(user.user_id, Language.CZECH, now=now)
+    assert picked is not None and picked.id in {c.id for c in cards[12:]}
+
+    # Small 3-card deck integration: FORGOT card waits 3m while non-relearning cooled/in-cooldown cards cycle round-robin.
+    small_entries = [ParsedCard(term=f"s{i}", translations=(f"st{i}",)) for i in range(3)]
+    s_cards = db_module.add_cards(user.user_id, Language.FINNISH, small_entries, now=t0)
+    t_step = now
+    for c in s_cards:
+        t_step += timedelta(seconds=2)
+        db_module.apply_review(user.user_id, c.id, ReviewRating.REMEMBER, PromptSide.TERM, t_step - timedelta(seconds=1), now=t_step)
+    # Now all 3 Finnish cards are future-due and inside cooldown. Grade s0 FORGOT -> must NOT return immediately after s1.
+    t_step += timedelta(seconds=2)
+    _, _, after_forgot, _ = db_module.apply_review_and_fetch_next(
+        user.user_id, Language.FINNISH, s_cards[0].id, ReviewRating.FORGOT, PromptSide.TERM, t_step - timedelta(seconds=1), now=t_step
+    )
+    assert after_forgot is not None and after_forgot.id == s_cards[1].id
+    t_step += timedelta(seconds=2)
+    _, _, after_s1, _ = db_module.apply_review_and_fetch_next(
+        user.user_id, Language.FINNISH, s_cards[1].id, ReviewRating.REMEMBER, PromptSide.TERM, t_step - timedelta(seconds=1), now=t_step
+    )
+    assert after_s1 is not None and after_s1.id == s_cards[2].id

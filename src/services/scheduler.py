@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence, Tuple
+from core.logger_config import logger
 from db.models import Card, ReviewRating
 
 MAX_ACTIVE_DURATION_MS = 30_000
@@ -12,11 +13,14 @@ MIN_EASE_FACTOR = 1.3
 MAX_EASE_FACTOR = 3.0
 MAX_INTERVAL_DAYS = 365.0
 BASE_REMEMBER_INTERVAL_DAYS = 3.0
+MIN_EARLY_INTERVAL_BUMP_DAYS = 0.1
 INSTANT_RECALL_MULTIPLIER = 1.25
 ACTIVE_RECENCY_DAYS = 30
 OLD_DECK_CADENCE = 4
 LOCALITY_RADIUS = 15
 AHEAD_POOL_SIZE = 10
+AHEAD_COOLDOWN_MINUTES = 60
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,29 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _to_epoch_ms(dt: datetime) -> int:
+    # Convert UTC datetime to exact floored integer milliseconds since Unix epoch.
+    delta = ensure_utc(dt) - _EPOCH
+    return (delta.days * 86400 + delta.seconds) * 1000 + (delta.microseconds // 1000)
+
+
+def compute_shown_ms(now: datetime, card: Optional[Card] = None) -> int:
+    # Compute exact millisecond render timestamp strictly greater than card.last_reviewed_at to prevent self-deadlock.
+    now_ms = _to_epoch_ms(now)
+    if card is not None and card.last_reviewed_at is not None:
+        last_ms = _to_epoch_ms(card.last_reviewed_at)
+        if now_ms <= last_ms:
+            bumped_ms = last_ms + 1
+            logger.debug(f"Bumped shown_ms for card #{card.id} from {now_ms} to {bumped_ms} (last_reviewed_ms={last_ms})")
+            return bumped_ms
+    return now_ms
+
+
+def shown_ms_to_datetime(shown_ms: int) -> datetime:
+    # Convert integer millisecond epoch timestamp back to an exact UTC-aware datetime.
+    return _EPOCH + timedelta(milliseconds=shown_ms)
+
+
 def _compute_remember(
     prev_streak: int,
     prev_interval: float,
@@ -49,7 +76,8 @@ def _compute_remember(
     # Compute (new_streak, new_interval_days, new_ease) for 'remember' / instant 'next' with anti-cramming guard.
     if prev_interval > 0.0 and elapsed_days is not None and elapsed_days < 0.5 * prev_interval:
         scaled = prev_interval * (1.0 + (prev_ease - 1.0) * (elapsed_days / prev_interval))
-        return prev_streak, min(MAX_INTERVAL_DAYS, round(scaled, 1)), prev_ease
+        bumped = max(round(prev_interval + MIN_EARLY_INTERVAL_BUMP_DAYS, 2), round(scaled, 2))
+        return prev_streak, min(MAX_INTERVAL_DAYS, bumped), prev_ease
     if instant and prev_streak == 0 and (elapsed_days is None or elapsed_days >= 1.0):
         # Instant recall on front without reveal skips starter step when not just forgotten.
         effective_base = max(BASE_REMEMBER_INTERVAL_DAYS, elapsed_days) if elapsed_days is not None else BASE_REMEMBER_INTERVAL_DAYS
@@ -168,5 +196,15 @@ def pick_next_card(
             )
             return _pick_with_locality(pool, last_card_id)
         return min(recent_pool, key=lambda c: (ensure_utc(c.due_at), _staleness_ts(c), c.id))
-    ahead_pool = sorted(filtered, key=lambda c: (ensure_utc(c.due_at), _staleness_ts(c), c.id))[:AHEAD_POOL_SIZE]
-    return _pick_with_locality(ahead_pool, last_card_id)
+    non_relearning = [c for c in filtered if not (c.interval_days == 0.0 and c.last_reviewed_at is not None)]
+    ahead_candidates = non_relearning if non_relearning else filtered
+    cooldown_cutoff = now_utc - timedelta(minutes=AHEAD_COOLDOWN_MINUTES)
+    cooled_down = [
+        c for c in ahead_candidates if c.last_reviewed_at is None or ensure_utc(c.last_reviewed_at) <= cooldown_cutoff
+    ]
+    if cooled_down:
+        ahead_pool = sorted(cooled_down, key=lambda c: (ensure_utc(c.due_at), _staleness_ts(c), c.id))[:AHEAD_POOL_SIZE]
+        return _pick_with_locality(ahead_pool, last_card_id)
+    picked = min(ahead_candidates, key=lambda c: (_staleness_ts(c), ensure_utc(c.due_at), c.id))
+    logger.debug(f"Ahead-mode cooldown fallback picked stalest card #{picked.id} from {len(ahead_candidates)} candidate(s)")
+    return picked

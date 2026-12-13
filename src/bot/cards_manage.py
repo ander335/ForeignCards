@@ -29,6 +29,7 @@ from db.db import (
     update_card_field,
 )
 from db.models import Card, Language, User
+from services.scheduler import compute_shown_ms
 from services.card_parser import (
     MAX_CONTEXT_LEN,
     MAX_EXAMPLE_LEN,
@@ -135,9 +136,9 @@ async def _handle_edit_reply(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await context.bot.send_message(chat_id=chat_id, text=f"Card #{card_id} not found.")
         return
 
-    shown_ts = int(datetime.now(timezone.utc).timestamp())
+    shown_ms = compute_shown_ms(datetime.now(timezone.utc), updated)
     reset_count = get_card_forget_count(updated.id)
-    card_text, card_markup = render_card_front(updated, user, shown_ts=shown_ts, reset_count=reset_count)
+    card_text, card_markup = render_card_front(updated, user, shown_ms=shown_ms, reset_count=reset_count)
     if origin_msg_id:
         try:
             await context.bot.edit_message_text(
