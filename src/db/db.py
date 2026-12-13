@@ -365,6 +365,18 @@ def _fetch_candidates_with_forgets_in_session(
         .limit(limit)
         .subquery()
     )
+    stale_ahead_sq = (
+        select(Card.id)
+        .where(
+            *base_cond,
+            Card.due_at > ts,
+            or_(Card.interval_days > 0.0, Card.last_reviewed_at.is_(None)),
+            or_(Card.last_reviewed_at.is_(None), Card.last_reviewed_at < recent_cutoff),
+        )
+        .order_by(staleness.asc(), Card.due_at.asc(), Card.id.asc())
+        .limit(limit)
+        .subquery()
+    )
     ahead_sq = (
         select(Card.id)
         .where(
@@ -388,6 +400,7 @@ def _fetch_candidates_with_forgets_in_session(
         select(relearning_sq.c.id),
         select(recent_sq.c.id),
         select(due_sq.c.id),
+        select(stale_ahead_sq.c.id),
         select(ahead_sq.c.id),
         select(ahead_fallback_sq.c.id),
     ).subquery()

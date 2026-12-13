@@ -399,3 +399,58 @@ def test_db_ahead_query_surfaces_cooled_down_cards_beyond_top_11_and_respects_re
         user.user_id, Language.FINNISH, s_cards[1].id, ReviewRating.REMEMBER, PromptSide.TERM, t_step - timedelta(seconds=1), now=t_step
     )
     assert after_s1 is not None and after_s1.id == s_cards[2].id
+
+
+def test_ahead_mode_prioritizes_stale_old_cards_over_recent_1d_cards():
+    now = datetime(2026, 12, 13, 13, 55, tzinfo=timezone.utc)
+    # Cards reviewed 3-4h ago with 1+d future due_at must NOT shadow 3+ year old cards.
+    recent_3h = _make_card(4147, streak=1, interval_days=3.48, due_at=now + timedelta(days=3.48), last_reviewed_at=now - timedelta(hours=4))
+    recent_2h = _make_card(3847, streak=1, interval_days=1.85, due_at=now + timedelta(days=1.85), last_reviewed_at=now - timedelta(hours=2))
+    old_2019 = _make_card(3586, streak=3, interval_days=13.6, due_at=now + timedelta(days=13.6), last_reviewed_at=datetime(2019, 9, 10, 19, 43, tzinfo=timezone.utc))
+    old_2020 = _make_card(3530, streak=5, interval_days=58.8, due_at=now + timedelta(days=58.8), last_reviewed_at=datetime(2020, 1, 5, 10, 0, tzinfo=timezone.utc))
+    assert pick_next_card([recent_2h, recent_3h, old_2020, old_2019], now=now).id == 3586
+
+    # When recent_pool cards ARE due (due_at <= now) and due old_pool is empty, 3:1 cadence pulls >30d-stale old card on prefer_old=True.
+    due_recent = _make_card(4100, streak=1, interval_days=3.0, due_at=now - timedelta(hours=1), last_reviewed_at=now - timedelta(days=3))
+    assert pick_next_card([due_recent, old_2019], now=now, prefer_old=False).id == 4100
+    assert pick_next_card([due_recent, old_2019], now=now, prefer_old=True).id == 3586
+
+
+def test_db_ahead_query_surfaces_stale_old_cards_and_applies_3_to_1_due_cadence():
+    db_module.init_db("sqlite:///:memory:")
+    t_old = datetime(2020, 5, 1, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
+    user = db_module.create_user_if_missing(98336105, "Tester", is_authorized=True)
+    # Create 15 recent (3-4h ago, due +1.8d..+3.5d) cards and 5 old (2020, due +15d..+30d) cards.
+    entries = [ParsedCard(term=f"c{i}", translations=(f"t{i}",)) for i in range(20)]
+    cards = db_module.add_cards(user.user_id, Language.CZECH, entries, now=t_old)
+    with db_module.db_session(commit=True) as s:
+        for idx, c in enumerate(cards):
+            row = s.query(Card).filter_by(id=c.id).first()
+            if idx < 15:
+                row.streak = 1
+                row.interval_days = 2.0 + idx * 0.1
+                row.last_reviewed_at = now - timedelta(hours=4)
+                row.due_at = now + timedelta(days=2.0 + idx * 0.1)
+            else:
+                row.streak = 4
+                row.interval_days = 15.0 + idx
+                row.last_reviewed_at = t_old + timedelta(days=idx - 15)
+                row.due_at = now + timedelta(days=15.0 + idx)
+
+    # Ahead mode must pick the stalest 2020 card (#16, idx=15), never a 4h-ago recent card.
+    picked, _ = db_module.fetch_next_card(user.user_id, Language.CZECH, now=now)
+    assert picked is not None and picked.id == cards[15].id
+
+    # Mark first 3 recent cards as due -> deck_review_count=0 (prefer_old=True) picks 2020 card; next 3 picks are due recent cards.
+    with db_module.db_session(commit=True) as s:
+        for c in cards[:3]:
+            row = s.query(Card).filter_by(id=c.id).first()
+            row.due_at = now - timedelta(minutes=10)
+            row.last_reviewed_at = now - timedelta(days=3)
+    p0, _ = db_module.fetch_next_card(user.user_id, Language.CZECH, now=now)
+    assert p0 is not None and p0.id == cards[15].id
+    _, _, p1, _ = db_module.apply_review_and_fetch_next(
+        user.user_id, Language.CZECH, p0.id, ReviewRating.REMEMBER, PromptSide.TERM, now - timedelta(seconds=2), now=now
+    )
+    assert p1 is not None and p1.id in {c.id for c in cards[:3]}

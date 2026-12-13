@@ -160,6 +160,12 @@ def _is_recent_active(card: Card, now_utc: datetime) -> bool:
     return ensure_utc(card.last_reviewed_at) >= (now_utc - timedelta(days=ACTIVE_RECENCY_DAYS))
 
 
+def _is_stale_old(card: Card, now_utc: datetime) -> bool:
+    # Return True if card was never reviewed or last reviewed more than ACTIVE_RECENCY_DAYS ago.
+    if card.last_reviewed_at is None: return True
+    return ensure_utc(card.last_reviewed_at) < (now_utc - timedelta(days=ACTIVE_RECENCY_DAYS))
+
+
 def _pick_with_locality(pool: Sequence[Card], last_card_id: Optional[int]) -> Card:
     # Prefer an ID-neighbor within LOCALITY_RADIUS if present, otherwise return pool[0].
     if last_card_id is not None:
@@ -169,6 +175,16 @@ def _pick_with_locality(pool: Sequence[Card], last_card_id: Optional[int]) -> Ca
     return pool[0]
 
 
+def _pick_stalest_old(cards: Sequence[Card], last_card_id: Optional[int]) -> Card:
+    # Pick from the stalest UTC calendar date in cards, applying ID-locality within LOCALITY_RADIUS.
+    stalest_date = min(_staleness_ts(c).date() for c in cards)
+    pool = sorted(
+        [c for c in cards if _staleness_ts(c).date() == stalest_date],
+        key=lambda c: (_staleness_ts(c), ensure_utc(c.due_at), c.id),
+    )
+    return _pick_with_locality(pool, last_card_id)
+
+
 def pick_next_card(
     candidates: Sequence[Card],
     now: Optional[datetime] = None,
@@ -176,27 +192,28 @@ def pick_next_card(
     exclude_card_id: Optional[int] = None,
     prefer_old: bool = False,
 ) -> Optional[Card]:
-    # Pick next study card: expired relearning immediately, then 3:1 recent-active vs stalest old-deck due cards.
+    # Pick next study card: expired relearning first, 3:1 recent/old when due, and >30d-stale old cards before studying ahead.
     if not candidates: return None
     now_utc = ensure_utc(now or datetime.now(timezone.utc))
     filtered = [c for c in candidates if c.id != exclude_card_id] if exclude_card_id is not None else list(candidates)
     if not filtered: filtered = list(candidates)
     due_pool = [c for c in filtered if ensure_utc(c.due_at) <= now_utc]
+    non_relearning = [c for c in filtered if not (c.interval_days == 0.0 and c.last_reviewed_at is not None)]
+    stale_old = [c for c in non_relearning if _is_stale_old(c, now_utc)]
     if due_pool:
         relearning = [c for c in due_pool if c.interval_days == 0.0 and c.last_reviewed_at is not None]
         if relearning: return min(relearning, key=lambda c: (ensure_utc(c.due_at), c.id))
         recent_pool = [c for c in due_pool if _is_recent_active(c, now_utc)]
         old_pool = [c for c in due_pool if not _is_recent_active(c, now_utc)]
-        use_old = (prefer_old and bool(old_pool)) or not recent_pool
-        if use_old:
-            stalest_date = min(_staleness_ts(c).date() for c in old_pool)
-            pool = sorted(
-                [c for c in old_pool if _staleness_ts(c).date() == stalest_date],
-                key=lambda c: (_staleness_ts(c), ensure_utc(c.due_at), c.id),
-            )
-            return _pick_with_locality(pool, last_card_id)
+        if (prefer_old and old_pool) or not recent_pool: return _pick_stalest_old(old_pool, last_card_id)
+        if prefer_old and stale_old:
+            logger.debug(f"Cadence 3:1 fallback selected stale old card over {len(recent_pool)} recent due card(s)")
+            return _pick_stalest_old(stale_old, last_card_id)
         return min(recent_pool, key=lambda c: (ensure_utc(c.due_at), _staleness_ts(c), c.id))
-    non_relearning = [c for c in filtered if not (c.interval_days == 0.0 and c.last_reviewed_at is not None)]
+    if stale_old:
+        picked = _pick_stalest_old(stale_old, last_card_id)
+        logger.debug(f"Ahead mode prioritized >{ACTIVE_RECENCY_DAYS}d-stale/unseen card #{picked.id} from {len(stale_old)} old candidate(s)")
+        return picked
     ahead_candidates = non_relearning if non_relearning else filtered
     cooldown_cutoff = now_utc - timedelta(minutes=AHEAD_COOLDOWN_MINUTES)
     cooled_down = [
