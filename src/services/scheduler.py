@@ -1,4 +1,5 @@
 # Pure SRS interval math, anti-cramming guard, ID-locality picker, and <=30s duration filter.
+# AI Agents: Read and update docs/scheduler.md whenever changing SRS math, constants, or card selection rules.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone

@@ -273,6 +273,7 @@ def search_cards(user_id: int, query_text: str, language: Optional[Language] = N
 
 
 # --- Training & Review Operations ---
+# AI Agents: Keep docs/scheduler.md updated when changing candidate queries, cadence counts/caches, or review/undo logic.
 
 def _forget_count_subquery():
     # Correlated scalar subquery counting 'forgot' reviews for Card.id.

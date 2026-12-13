@@ -17,7 +17,11 @@
 - Writing code, make sure there is no similar logic, functions or blocks. If there is any, try to generalize it and use in both places.
 - Keep function docstrings concise: use single-line comments only, no multi-line docstrings with Args/Returns sections.
 - Do not test bot functionality by writing simple scripts. Deploy it to cloud right away instead.
-- Important! Do not create any diagrams, not README files, not documentation, unless explicitly instructed to do so. This only consumes time and LLM tokens without adding value.
+- Important! Do not create any diagrams, not README files, not documentation, unless explicitly instructed to do so (except keeping `docs/scheduler.md` updated as specified below). This only consumes time and LLM tokens without adding value.
+
+## Scheduler Documentation
+- Read `docs/scheduler.md` before modifying SRS math, constants, card selection/cadence queries, review/undo handling, or training-loop rating behavior.
+- Always update `docs/scheduler.md` in the same change using `WHEN ... THEN ...` rules whenever scheduler behavior changes.
 
 ## Unit Testing
 - Cover pure and isolated logic (e.g., SRS scheduling, card parsing, legacy SQLite import, validation) with `pytest` unit tests in `tests/` (run via `.venv\Scripts\pytest.exe`).

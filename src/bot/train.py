@@ -1,4 +1,5 @@
 # Single-message flashcard training loop with stateless callbacks: Show, Next/Remember, Forgot/Don't remember, Back, and Archive.
+# AI Agents: Keep docs/scheduler.md updated when changing rating actions, instant Next, Forgot/Don't remember labels, recency/reset headers, or undo/endless-loop behavior.
 
 import asyncio
 import html
